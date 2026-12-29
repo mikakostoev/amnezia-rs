@@ -10,11 +10,13 @@
 //! - [`power`]   sleep/wake notifications, active session secret storage, reconnect policy
 
 pub mod config;
+pub mod dnsnative;
 pub mod engine;
 pub mod ipc;
 pub mod journal;
 pub mod netcfg;
 pub mod power;
+pub mod routesock;
 pub mod utun;
 
 /// Best-effort wipe of in-memory secret bytes (volatile writes so the

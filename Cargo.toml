@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["app", "utun-proto"]
+exclude = ["vendor/amneziawg-rs", "spike"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

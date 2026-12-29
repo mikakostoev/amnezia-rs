@@ -39,27 +39,48 @@
 #
 # Environment (normal user mode only):
 #   HELPER_BIN=/path/to/binary   override helper binary source
-#   (default: utun-proto/target/release/utun-helper, then
+#   (default: target/release/utun-helper, then
 #             helper/target/release/amneziars-helper)
-# In --as-root mode the source is fixed to
-#   <repo>/utun-proto/target/release/utun-helper
-# and HELPER_BIN is deliberately ignored.
+# In --as-root mode the source is fixed to, in order:
+#   1. <script-dir>/utun-helper when this script ships inside the signed
+#      app bundle (Contents/Resources, H3 bundle mode), else
+#   2. <repo>/target/release/utun-helper
+# and HELPER_BIN is deliberately ignored. The app passes
+# --expected-{script,helper,plist}-sha256 values embedded at build time;
+# in --as-root mode this root script re-verifies them (and, in bundle
+# mode, the app bundle signature) immediately before installing, so a
+# tampered file in ~/Applications makes installation fail closed even
+# though the prompt itself runs as root.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
+
+# Bundle mode (H3): make-app.sh copies this script, the helper binary and
+# the plist template into AmneziaRust.app/Contents/Resources/. When those
+# siblings exist, they (inside the signed bundle) are the install sources.
+BUNDLE_HELPER=""
+BUNDLE_PLIST=""
+if [ -f "$SCRIPT_DIR/utun-helper" ] && [ -f "$SCRIPT_DIR/dev.amneziars.helper.plist" ]; then
+    BUNDLE_HELPER="$SCRIPT_DIR/utun-helper"
+    BUNDLE_PLIST="$SCRIPT_DIR/dev.amneziars.helper.plist"
+fi
 
 LABEL="dev.amneziars.helper"
 DEST_BIN="/usr/local/libexec/amneziars-helper"
 DEST_PLIST="/Library/LaunchDaemons/dev.amneziars.helper.plist"
 SOCKET="/var/run/amneziars-helper.sock"
 LOG_FILE="/var/log/amneziars-helper.log"
-PLIST_TEMPLATE="$ROOT_DIR/helper/launchd/dev.amneziars.helper.plist"
+PLIST_TEMPLATE="${BUNDLE_PLIST:-$ROOT_DIR/helper/launchd/dev.amneziars.helper.plist}"
 PLACEHOLDER_ESC='&lt;ALLOWED_UID&gt;'
 TMP_PLIST=""
 
 AS_ROOT=0
 ALLOWED_UID_ARG=""
+EXPECTED_SCRIPT_SHA256=""
+EXPECTED_HELPER_SHA256=""
+EXPECTED_PLIST_SHA256=""
 
 cleanup_tmp_plist() {
     if [ -n "$TMP_PLIST" ] && [ -f "$TMP_PLIST" ]; then
@@ -124,7 +145,7 @@ require_root_user() {
 
 require_base_commands() {
     local cmd
-    for cmd in install plutil launchctl stat file sed mktemp id uname; do
+    for cmd in install plutil launchctl stat file sed mktemp id uname shasum; do
         if ! command -v "$cmd" >/dev/null 2>&1; then
             die "required command not found: $cmd"
         fi
@@ -155,6 +176,46 @@ require_not_symlink() {
     if [ -L "$path" ]; then
         die "refusing symbolic link at fixed path: $path"
     fi
+}
+
+# Verify a file against an expected lowercase sha256 (H3). Empty expected
+# value means "not pinned by caller" and is a no-op; the app always pins.
+verify_sha256_file() {
+    local file="$1" expected="$2" label="$3" actual
+    if [ -z "$expected" ]; then
+        return 0
+    fi
+    if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+        die "invalid expected sha256 for $label (must be 64 lowercase hex chars)"
+    fi
+    actual="$(shasum -a 256 "$file")"
+    actual="${actual%% *}"
+    if [ "$actual" != "$expected" ]; then
+        die "sha256 mismatch for $label ($file): expected $expected, got $actual — refusing to install"
+    fi
+}
+
+# In bundle mode as root, verify the containing .app signature first: a
+# tampered Resources/ script or binary breaks the bundle seal.
+verify_bundle_signature_if_any() {
+    if [ -z "$BUNDLE_HELPER" ] || [ "$AS_ROOT" -ne 1 ]; then
+        return 0
+    fi
+    local bundle
+    bundle="$(cd "$SCRIPT_DIR/../.." && pwd)"
+    case "$bundle" in
+        *.app)
+            if ! command -v codesign >/dev/null 2>&1; then
+                die "codesign not found; refusing bundle-mode install without signature check"
+            fi
+            if ! codesign --verify --strict "$bundle" >/dev/null 2>&1; then
+                die "app bundle signature verification failed ($bundle) — refusing to install from a tampered bundle"
+            fi
+            ;;
+        *)
+            die "bundle-mode resources are not inside a .app bundle: $bundle"
+            ;;
+    esac
 }
 
 # Check a directory is root-owned and not world-writable.
@@ -189,13 +250,17 @@ require_safe_root_dir() {
 }
 
 find_helper_binary() {
-    local fixed_bin="$ROOT_DIR/utun-proto/target/release/utun-helper"
+    local fixed_bin="$ROOT_DIR/target/release/utun-helper"
 
-    # --as-root (app admin prompt): only the fixed repo build path, never an
-    # environment-supplied binary.
+    # --as-root (app admin prompt): bundle resource first (H3), then the
+    # fixed repo build path; never an environment-supplied binary.
     if [ "$AS_ROOT" -eq 1 ]; then
+        if [ -n "$BUNDLE_HELPER" ]; then
+            printf '%s\n' "$BUNDLE_HELPER"
+            return 0
+        fi
         if [ ! -f "$fixed_bin" ] || [ ! -x "$fixed_bin" ]; then
-            die "helper binary not found: $fixed_bin. Build it first (cargo build --release --manifest-path utun-proto/Cargo.toml)"
+            die "helper binary not found: $fixed_bin. Build it first (cargo build --release --locked --manifest-path utun-proto/Cargo.toml)"
         fi
         printf '%s\n' "$fixed_bin"
         return 0
@@ -275,6 +340,15 @@ do_install() {
         *arm64*) ;;
         *) printf 'WARNING: helper binary does not report arm64: %s\n' "$bin_type" >&2 ;;
     esac
+
+    # H3 trust chain, re-verified as root immediately before installing:
+    # bundle signature (bundle mode only), then sha256 of this script, the
+    # helper binary and the plist template against the values the app
+    # embedded at build time. Any mismatch fails closed.
+    verify_bundle_signature_if_any
+    verify_sha256_file "$SCRIPT_PATH" "$EXPECTED_SCRIPT_SHA256" "install script"
+    verify_sha256_file "$src_bin" "$EXPECTED_HELPER_SHA256" "helper binary"
+    verify_sha256_file "$PLIST_TEMPLATE" "$EXPECTED_PLIST_SHA256" "plist template"
 
     require_safe_root_dir "/Library/LaunchDaemons" strict
     require_safe_root_dir "/usr/local"
@@ -433,10 +507,10 @@ Verify (read-only):
   ls -l $SOCKET          # expect 0600, owner = allowed uid
   sudo tail -n 50 $LOG_FILE
 
-Optional CLI diagnostics (utun-proto/target/release/utun-ctl):
-  utun-proto/target/release/utun-ctl ping
-  utun-proto/target/release/utun-ctl status
-  utun-proto/target/release/utun-ctl stats
+Optional CLI diagnostics (target/release/utun-ctl):
+  target/release/utun-ctl ping
+  target/release/utun-ctl status
+  target/release/utun-ctl stats
 
 Uninstall:
   scripts/install-helper.sh --uninstall
@@ -501,6 +575,27 @@ while [ "$#" -gt 0 ]; do
                 die "--allowed-uid requires a numeric UID argument"
             fi
             ALLOWED_UID_ARG="$2"
+            shift 2
+            ;;
+        --expected-script-sha256)
+            if [ "$#" -lt 2 ]; then
+                die "--expected-script-sha256 requires a value"
+            fi
+            EXPECTED_SCRIPT_SHA256="$2"
+            shift 2
+            ;;
+        --expected-helper-sha256)
+            if [ "$#" -lt 2 ]; then
+                die "--expected-helper-sha256 requires a value"
+            fi
+            EXPECTED_HELPER_SHA256="$2"
+            shift 2
+            ;;
+        --expected-plist-sha256)
+            if [ "$#" -lt 2 ]; then
+                die "--expected-plist-sha256 requires a value"
+            fi
+            EXPECTED_PLIST_SHA256="$2"
             shift 2
             ;;
         --uninstall)

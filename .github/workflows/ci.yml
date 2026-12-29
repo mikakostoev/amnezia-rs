@@ -12,12 +12,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Show toolchain
         run: rustc --version && cargo --version && uname -a
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy (warnings denied)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Engine tests (vendored)
-        run: cargo test --manifest-path vendor/amneziawg-rs/Cargo.toml --lib --no-default-features --features amnezia
-      - name: Helper and library tests
-        run: cargo test --manifest-path utun-proto/Cargo.toml
-      - name: App tests
-        run: cargo test --manifest-path app/Cargo.toml
+        run: cargo test --locked --manifest-path vendor/amneziawg-rs/Cargo.toml --lib --no-default-features --features amnezia
+      - name: Workspace tests (helper, library, app)
+        run: cargo test --locked --workspace
       - name: Build app bundle (ad-hoc in CI)
         env:
           AMNEZIARS_SIGN_ADHOC: "1"

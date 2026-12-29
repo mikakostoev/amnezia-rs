@@ -43,7 +43,7 @@
 打开 Terminal 并运行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/23b6d44a926c5200bd360c9c6d95bcd6e67098f2/scripts/install.sh | bash
 ```
 
 该脚本会：
@@ -63,7 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/main/scripts
 ### 一行命令卸载
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/main/scripts/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/23b6d44a926c5200bd360c9c6d95bcd6e67098f2/scripts/install.sh | bash -s -- --uninstall
 ```
 
 该命令会停止并移除 helper LaunchDaemon 及其固定文件，并删除

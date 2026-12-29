@@ -23,7 +23,10 @@ fn parse_default_route_output_v6_link_local_gateway() {
 fn parse_default_route_output_v6_global_gateway_and_link_reference() {
     let global = "destination: ::\n gateway: 2001:db8::1\n interface: en1\n";
     let route = parse_default_route_output(global).expect("global v6 gateway parses");
-    assert_eq!(route.gateway, Some("2001:db8::1".parse::<IpAddr>().unwrap()));
+    assert_eq!(
+        route.gateway,
+        Some("2001:db8::1".parse::<IpAddr>().unwrap())
+    );
     assert_eq!(route.gateway_scope, None);
     assert_eq!(route.interface, "en1");
 
@@ -37,10 +40,6 @@ fn parse_default_route_output_v6_global_gateway_and_link_reference() {
 #[test]
 fn parse_default_route_output_v6_missing_interface_or_bad_scope_errors() {
     assert!(parse_default_route_output("destination: ::\n gateway: 2001:db8::1\n").is_err());
-    assert!(
-        parse_default_route_output("gateway: fe80::1%\ninterface: en0\n").is_err()
-    );
-    assert!(
-        parse_default_route_output("gateway: fe80::1%en0;rm\ninterface: en0\n").is_err()
-    );
+    assert!(parse_default_route_output("gateway: fe80::1%\ninterface: en0\n").is_err());
+    assert!(parse_default_route_output("gateway: fe80::1%en0;rm\ninterface: en0\n").is_err());
 }

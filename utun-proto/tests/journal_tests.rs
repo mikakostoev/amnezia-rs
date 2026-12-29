@@ -6,12 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nblib_awg::core::routing::Cidr;
 use utun_proto::journal::{
     read_journal_at, recover_at_startup_with, remove_journal_at, replay_journal_with,
-    validate_journal_state, write_journal_at, DnsJournal, JournalState, JOURNAL_FILE_NAME,
-    JOURNAL_VERSION,
+    validate_journal_state, write_journal_at, DnsJournal, JournalRoute, JournalState,
+    JOURNAL_FILE_NAME, JOURNAL_VERSION,
 };
-use utun_proto::netcfg::{DnsSnapshot, NetCleanupSnapshot};
+use utun_proto::netcfg::{
+    build_cleanup_plan, route_add_argv, route_delete_argv, DefaultRoute, DnsCleanupPlan,
+    DnsSnapshot, NetCleanupSnapshot, PlannedRoute,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -42,8 +46,7 @@ impl TempDir {
     fn create_0700(label: &str) -> Self {
         let t = Self::new_path(label);
         fs::create_dir_all(&t.path).expect("create temp dir");
-        fs::set_permissions(&t.path, fs::Permissions::from_mode(0o700))
-            .expect("chmod temp dir");
+        fs::set_permissions(&t.path, fs::Permissions::from_mode(0o700)).expect("chmod temp dir");
         t
     }
 
@@ -59,8 +62,10 @@ impl Drop for TempDir {
 }
 
 fn sample_state() -> JournalState {
+    // Legacy v1 fixture: argv-carrying journals must stay readable.
     JournalState {
-        version: JOURNAL_VERSION,
+        version: 1,
+        routes: Vec::new(),
         ifname: "utun4".to_string(),
         route_del_args: vec![
             vec![
@@ -114,7 +119,10 @@ fn journal_state_serialize_roundtrip_no_secrets() {
             "config_b64",
             "allowed_ips",
         ] {
-            assert!(!json.contains(forbidden), "journal leaked field {forbidden}");
+            assert!(
+                !json.contains(forbidden),
+                "journal leaked field {forbidden}"
+            );
         }
     }
 
@@ -239,10 +247,120 @@ fn journal_validation_rejects_bad_ifname_argv_and_service() {
 }
 
 #[test]
+fn journal_v2_route_validation_rejects_bad_routes() {
+    fn v2_state(routes: Vec<JournalRoute>) -> JournalState {
+        JournalState {
+            version: JOURNAL_VERSION,
+            ifname: "utun4".to_string(),
+            route_del_args: Vec::new(),
+            routes,
+            dns: None,
+        }
+    }
+    fn route(
+        destination: &str,
+        prefix: u8,
+        gateway: Option<&str>,
+        scope: Option<&str>,
+        host: bool,
+    ) -> JournalRoute {
+        JournalRoute {
+            destination: destination.parse().unwrap(),
+            prefix,
+            gateway: gateway.map(|g| g.parse().unwrap()),
+            gateway_scope: scope.map(str::to_string),
+            interface: "en0".to_string(),
+            host,
+        }
+    }
+    // Valid host route with global gateway.
+    assert!(validate_journal_state(&v2_state(vec![route(
+        "192.0.2.10",
+        32,
+        Some("192.0.2.1"),
+        None,
+        true
+    )]))
+    .is_ok());
+    // Prefix out of range.
+    assert!(
+        validate_journal_state(&v2_state(vec![route("192.0.2.10", 33, None, None, false)]))
+            .is_err()
+    );
+    // Host route must use the maximum prefix.
+    assert!(validate_journal_state(&v2_state(vec![route(
+        "192.0.2.10",
+        24,
+        Some("192.0.2.1"),
+        None,
+        true
+    )]))
+    .is_err());
+    // Gateway family mismatch.
+    assert!(validate_journal_state(&v2_state(vec![route(
+        "2001:db8::1",
+        128,
+        Some("192.0.2.1"),
+        None,
+        true
+    )]))
+    .is_err());
+    // Link-local gateway without scope.
+    assert!(validate_journal_state(&v2_state(vec![route(
+        "2001:db8::1",
+        128,
+        Some("fe80::1"),
+        None,
+        true
+    )]))
+    .is_err());
+    // Link-local gateway with scope is accepted.
+    assert!(validate_journal_state(&v2_state(vec![route(
+        "2001:db8::1",
+        128,
+        Some("fe80::1"),
+        Some("en0"),
+        true
+    )]))
+    .is_ok());
+    // Non-host route must not carry a gateway.
+    assert!(validate_journal_state(&v2_state(vec![route(
+        "192.0.2.0",
+        24,
+        Some("192.0.2.1"),
+        None,
+        false
+    )]))
+    .is_err());
+    // Bad interface name.
+    let mut bad = route("192.0.2.0", 24, None, None, false);
+    bad.interface = "en0;rm".to_string();
+    assert!(validate_journal_state(&v2_state(vec![bad])).is_err());
+    // v2 must not carry legacy argv; v1 must not carry structured routes.
+    let mut legacy_in_v2 = v2_state(vec![]);
+    legacy_in_v2
+        .route_del_args
+        .push(vec!["-n".into(), "delete".into()]);
+    assert!(validate_journal_state(&legacy_in_v2).is_err());
+    let mut structured_in_v1 = sample_state();
+    structured_in_v1
+        .routes
+        .push(route("192.0.2.0", 24, None, None, false));
+    assert!(validate_journal_state(&structured_in_v1).is_err());
+}
+
+#[test]
 fn journal_snapshot_from_netcleanup() {
     let snapshot = NetCleanupSnapshot {
         ifname: "utun4".to_string(),
-        route_del_args: sample_state().route_del_args.clone(),
+        routes: vec![PlannedRoute {
+            destination: "192.0.2.10".parse().unwrap(),
+            prefix: 32,
+            gateway: Some("192.0.2.1".parse().unwrap()),
+            gateway_scope: None,
+            interface: "en0".to_string(),
+            host: true,
+        }],
         dns: Some(DnsSnapshot {
             service: "Wi-Fi".to_string(),
             original_servers: vec![
@@ -254,7 +372,11 @@ fn journal_snapshot_from_netcleanup() {
     let state = JournalState::from_snapshot(&snapshot);
     assert_eq!(state.version, JOURNAL_VERSION);
     assert_eq!(state.ifname, "utun4");
-    assert_eq!(state.route_del_args, snapshot.route_del_args);
+    assert!(state.route_del_args.is_empty());
+    assert_eq!(state.routes.len(), snapshot.routes.len());
+    assert_eq!(state.routes[0].destination, snapshot.routes[0].destination);
+    assert_eq!(state.routes[0].gateway, snapshot.routes[0].gateway);
+    assert!(state.routes[0].host);
     assert_eq!(
         state.dns,
         Some(DnsJournal {
@@ -268,7 +390,7 @@ fn journal_snapshot_from_netcleanup() {
 
     let no_dns = NetCleanupSnapshot {
         ifname: snapshot.ifname,
-        route_del_args: snapshot.route_del_args,
+        routes: snapshot.routes,
         dns: None,
     };
     let state = JournalState::from_snapshot(&no_dns);
@@ -330,7 +452,7 @@ fn replay_journal_with_continues_after_route_error() {
     let errors = replay_journal_with(&state, |_program, _args| {
         calls += 1;
         if calls == 1 {
-            Err(io::Error::new(io::ErrorKind::Other, "synthetic route error"))
+            Err(io::Error::other("synthetic route error"))
         } else {
             Ok(())
         }
@@ -350,9 +472,9 @@ fn recover_at_startup_with_temp_dir() {
     let outcome = recover_at_startup_with(tmp.path(), |program, args| {
         calls.push((program.to_string(), args.to_vec()));
         if program == "/sbin/route" && args.iter().any(|a| a == "-host") {
-            Err(io::Error::new(io::ErrorKind::Other, "synthetic route failure"))
+            Err(io::Error::other("synthetic route failure"))
         } else if program == "/usr/sbin/networksetup" {
-            Err(io::Error::new(io::ErrorKind::Other, "synthetic dns failure"))
+            Err(io::Error::other("synthetic dns failure"))
         } else {
             Ok(())
         }
@@ -363,7 +485,9 @@ fn recover_at_startup_with_temp_dir() {
     assert_eq!(outcome.route_errors, 1);
     assert!(outcome.dns_failed);
     assert_eq!(calls.len(), state.route_del_args.len() + 1);
-    assert!(read_journal_at(tmp.path()).expect("read after recover").is_none());
+    assert!(read_journal_at(tmp.path())
+        .expect("read after recover")
+        .is_none());
 
     // Second startup with no journal performs no calls.
     let mut second_calls = 0usize;
@@ -376,4 +500,97 @@ fn recover_at_startup_with_temp_dir() {
     assert_eq!(outcome2.route_errors, 0);
     assert!(!outcome2.dns_failed);
     assert_eq!(second_calls, 0);
+}
+
+/// H1 crash-injection: the journal is written from the full cleanup plan
+/// BEFORE any route/DNS mutation. Simulate a crash after the journal
+/// write but before / between / after each planned `route add`, then run
+/// startup recovery: every planned delete (reverse order) plus the DNS
+/// restore must be replayed, at every injection point. No exec happens:
+/// applies and replays are recorded by closures.
+#[test]
+fn crash_after_journal_before_apply_recovers_at_every_point() {
+    let default = DefaultRoute {
+        gateway: Some("192.0.2.1".parse::<IpAddr>().unwrap()),
+        gateway_scope: None,
+        interface: "en0".to_string(),
+    };
+    let allowed_ips = vec![
+        Cidr::try_from_string("0.0.0.0/0").expect("cidr"),
+        Cidr::try_from_string("2001:db8::/32").expect("cidr"),
+    ];
+    let dns = DnsCleanupPlan {
+        service: "Wi-Fi".to_string(),
+        original_servers: vec!["192.0.2.53".parse::<IpAddr>().unwrap()],
+        desired_servers: vec!["10.8.0.53".parse::<IpAddr>().unwrap()],
+    };
+    let plan = build_cleanup_plan(
+        "utun4",
+        Some("192.0.2.10".parse::<IpAddr>().unwrap()),
+        Some(&default),
+        &allowed_ips,
+        Some(dns),
+    )
+    .expect("plan builds");
+    assert_eq!(plan.routes.len(), 1 + 2 + 1, "endpoint + /0 halves + v6");
+    let snapshot = plan.snapshot();
+    assert_eq!(snapshot.routes.len(), plan.routes.len());
+    assert_eq!(
+        snapshot.dns.as_ref().map(|d| d.service.as_str()),
+        Some("Wi-Fi")
+    );
+
+    for applied in 0..=plan.routes.len() {
+        let tmp = TempDir::new_path(&format!("crash-after-{applied}"));
+        // Journal-before-apply: persist first, then (notionally) apply.
+        write_journal_at(tmp.path(), &JournalState::from_snapshot(&snapshot))
+            .expect("journal written before apply");
+        // Simulated applies up to the crash point (no real exec).
+        let mut applied_adds: Vec<Vec<String>> = Vec::new();
+        for route in plan.routes.iter().take(applied) {
+            applied_adds.push(route_add_argv(route));
+        }
+        assert_eq!(applied_adds.len(), applied);
+        // CRASH: no cleanup runs; the process simply dies here.
+        drop(applied_adds);
+
+        let mut replayed: Vec<(String, Vec<String>)> = Vec::new();
+        let outcome = recover_at_startup_with(tmp.path(), |program, args| {
+            replayed.push((program.to_string(), args.to_vec()));
+            Ok(())
+        })
+        .expect("recovery");
+        assert!(outcome.had_journal, "applied={applied}");
+        assert_eq!(outcome.route_errors, 0, "applied={applied}");
+        assert!(!outcome.dns_failed, "applied={applied}");
+
+        // Every planned delete replayed exactly once, in reverse order,
+        // regardless of how many adds happened before the crash.
+        let expected_dels: Vec<Vec<String>> =
+            plan.routes.iter().rev().map(route_delete_argv).collect();
+        let route_replays: Vec<Vec<String>> = replayed
+            .iter()
+            .filter(|(p, _)| p == "/sbin/route")
+            .map(|(_, a)| a.clone())
+            .collect();
+        assert_eq!(route_replays, expected_dels, "applied={applied}");
+        // DNS snapshot restored last, from the pre-apply original servers.
+        let last = replayed.last().expect("dns replay");
+        assert_eq!(last.0, "/usr/sbin/networksetup", "applied={applied}");
+        assert_eq!(
+            last.1,
+            vec![
+                "-setdnsservers".to_string(),
+                "Wi-Fi".to_string(),
+                "192.0.2.53".to_string()
+            ],
+            "applied={applied}"
+        );
+        assert!(
+            read_journal_at(tmp.path())
+                .expect("read after recover")
+                .is_none(),
+            "applied={applied}"
+        );
+    }
 }

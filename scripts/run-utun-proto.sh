@@ -16,13 +16,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROTO_DIR="$ROOT_DIR/utun-proto"
-HELPER_BIN="$PROTO_DIR/target/release/utun-helper"
+HELPER_BIN="$ROOT_DIR/target/release/utun-helper"
 
 usage() {
     printf 'Usage: %s <path-to-amneziawg.conf>\n' "${0##*/}" >&2
     printf '\n' >&2
     printf 'Builds utun-proto in release mode, then runs the helper as root:\n' >&2
-    printf '  sudo ./utun-proto/target/release/utun-helper run <config>\n' >&2
+    printf '  sudo ./target/release/utun-helper run <config>\n' >&2
     printf '\n' >&2
     printf 'The script only checks the config path (exists, readable, non-empty)\n' >&2
     printf 'and never prints or stores its contents. Ctrl-C stops the helper and\n' >&2
@@ -99,7 +99,7 @@ fi
 
 cat <<EOF
 == What will happen ==
-1. The script will run: sudo ./utun-proto/target/release/utun-helper run <your config>
+1. The script will run: sudo ./target/release/utun-helper run <your config>
    sudo will prompt for your password in this terminal. Nothing is installed
    permanently and no background service is created.
 2. The helper runs as root for this one test, creates a utun interface, applies
@@ -121,7 +121,7 @@ EOF
 
 cd "$ROOT_DIR"
 set +e
-sudo ./utun-proto/target/release/utun-helper run "$CONF_PATH"
+sudo ./target/release/utun-helper run "$CONF_PATH"
 RUN_STATUS=$?
 set -e
 

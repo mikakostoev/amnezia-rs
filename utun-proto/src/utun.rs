@@ -76,13 +76,7 @@ impl Utun {
             ));
         }
 
-        let fd = unsafe {
-            libc::socket(
-                libc::PF_SYSTEM,
-                libc::SOCK_DGRAM,
-                SYSPROTO_CONTROL,
-            )
-        };
+        let fd = unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, SYSPROTO_CONTROL) };
         if fd < 0 {
             return Err(permission_error(
                 "socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL)",
@@ -325,14 +319,15 @@ const _: () = {
     assert!(AF_INET6 == libc::AF_INET6 as u32);
 };
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn encode_ipv4_header_is_big_endian() {
-        let packet = [0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1];
+        let packet = [
+            0x45u8, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1,
+        ];
         let framed = encode_packet(&packet).unwrap();
         assert_eq!(&framed[..4], &[0, 0, 0, 2]);
         assert_eq!(&framed[4..], &packet);

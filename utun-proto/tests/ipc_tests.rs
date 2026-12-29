@@ -6,9 +6,10 @@ use std::os::unix::net::UnixStream;
 
 use utun_proto::config::MAX_CONFIG_BYTES;
 use utun_proto::ipc::{
-    decode_config_b64, get_peer_uid, read_json_line, read_line_limited,
+    decode_config_b64, decode_config_b64_secret, get_peer_uid, read_json_line, read_line_limited,
     request_connect_with_options, write_json_line, Request, MAX_LINE_BYTES,
 };
+use zeroize::Zeroize;
 
 #[test]
 fn ipc_roundtrip_newline_json() {
@@ -44,7 +45,7 @@ fn ipc_peer_uid_matches_current_process() {
 #[test]
 fn ipc_line_limit_enforced() {
     let mut data = Vec::new();
-    data.extend_from_slice(&vec![b'a'; 64]);
+    data.extend_from_slice(&[b'a'; 64]);
     data.push(b'\n');
     let mut reader = Cursor::new(data);
     assert!(read_line_limited(&mut reader, 32).is_err());
@@ -79,10 +80,11 @@ fn base64_config_size_limit() {
 
 #[test]
 fn connect_request_parses_optional_fields() {
-    let raw = r#"{"op":"connect","config_b64":"AA==","allowed_ips":["192.0.2.0/24"],"apply_dns":false}"#;
+    let raw =
+        r#"{"op":"connect","config_b64":"AA==","allowed_ips":["192.0.2.0/24"],"apply_dns":false}"#;
     let req: Request = serde_json::from_str(raw).expect("new fields parse");
     assert_eq!(req.op, "connect");
-    assert_eq!(req.config_b64.as_deref(), Some("AA=="));
+    assert_eq!(req.config_b64.as_deref().map(|s| s.as_str()), Some("AA=="));
     assert_eq!(req.allowed_ips, Some(vec!["192.0.2.0/24".to_string()]));
     assert_eq!(req.apply_dns, Some(false));
     assert!(!req.effective_apply_dns());
@@ -106,6 +108,40 @@ fn request_rejects_unknown_fields_with_new_schema() {
         r#"{"op":"connect","config_b64":"AA==","unknown":true}"#
     )
     .is_err());
+}
+
+#[test]
+fn request_debug_redacts_config_b64() {
+    // Distinctive base64-shaped marker that must never appear in Debug.
+    let raw = r#"{"op":"connect","config_b64":"U0VDUkVUTUFSW0VS"}"#;
+    let req: Request = serde_json::from_str(raw).expect("parses");
+    let debug = format!("{req:?}");
+    assert!(
+        !debug.contains("U0VDUkVUTUFSW0VS"),
+        "Debug leaked b64: {debug}"
+    );
+    assert!(!debug.contains("SECRET"));
+}
+
+#[test]
+fn request_config_b64_zeroizes_on_wipe() {
+    let mut req: Request =
+        serde_json::from_str(r#"{"op":"connect","config_b64":"QUJDREVGRw=="}"#).expect("parses");
+    let b64 = req.config_b64.as_mut().expect("present");
+    assert_eq!(b64.as_str(), "QUJDREVGRw==");
+    b64.zeroize();
+    assert!(b64.is_empty(), "Zeroizing<String> wipe cleared the payload");
+}
+
+#[test]
+fn decode_config_b64_secret_zeroizes_and_redacts() {
+    let mut secret = decode_config_b64_secret("QUJDREVGR0g=").expect("decodes");
+    assert_eq!(&*secret, b"ABCDEFGH");
+    let debug = format!("{secret:?}");
+    assert!(!debug.contains("ABCDEFGH"), "Debug leaked secret bytes");
+    secret.zeroize();
+    assert!(secret.is_empty());
+    assert!(decode_config_b64_secret("not base64 !!!").is_err());
 }
 
 #[test]

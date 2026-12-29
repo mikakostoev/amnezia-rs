@@ -3,9 +3,10 @@ use std::fs;
 use std::io::{self, BufReader};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,18 +22,57 @@ use utun_proto::power::{
     ReconnectResult, SecretConfig, Sleeper, TunnelOptions,
 };
 use utun_proto::utun::Utun;
-use utun_proto::{wipe_bytes, wipe_string};
+use utun_proto::wipe_bytes;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+// Self-pipe for signal wakeups (H5): the handler writes one byte so the
+// serve loop's poll() wakes immediately; the reader fd is polled there.
+static SIGNAL_WAKE_READER: AtomicI32 = AtomicI32::new(-1);
+static SIGNAL_WAKE_WRITER: AtomicI32 = AtomicI32::new(-1);
+
 extern "C" fn handle_signal(_sig: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
+    let writer = SIGNAL_WAKE_WRITER.load(Ordering::Relaxed);
+    if writer >= 0 {
+        let byte = [1u8; 1];
+        unsafe {
+            let _ = libc::write(writer, byte.as_ptr() as *const std::ffi::c_void, byte.len());
+        }
+    }
 }
 
 fn install_signal_handlers() {
+    if SIGNAL_WAKE_READER.load(Ordering::Relaxed) < 0 {
+        // SAFETY: pipe2 with O_NONBLOCK|O_CLOEXEC; fds start zeroed via
+        // the array initializer and are only stored on success.
+        unsafe {
+            let mut fds = [0 as libc::c_int; 2];
+            if libc::pipe(fds.as_mut_ptr()) == 0 {
+                for fd in fds {
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                    let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                    if fd_flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                    }
+                }
+                SIGNAL_WAKE_READER.store(fds[0], Ordering::Relaxed);
+                SIGNAL_WAKE_WRITER.store(fds[1], Ordering::Relaxed);
+            }
+        }
+    }
     unsafe {
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 }
@@ -43,18 +83,25 @@ struct RunningTunnel {
     iface: String,
     #[allow(dead_code)]
     mtu: u32,
+    /// H11: wall time of this tunnel's start, ms.
+    connect_ms: u64,
+    /// H11: route-add exec time during apply, ms.
+    route_exec_ms: u64,
 }
 
 impl RunningTunnel {
     fn stats(&self) -> EngineStats {
-        self.engine
+        let mut stats = self
+            .engine
             .as_ref()
             .map(|e| e.stats())
             .unwrap_or(EngineStats {
-                rx_bytes: 0,
-                tx_bytes: 0,
                 handshake_age_s: -1,
-            })
+                ..EngineStats::default()
+            });
+        stats.connect_ms = self.connect_ms;
+        stats.route_exec_ms = self.route_exec_ms;
+        stats
     }
 
     fn stop(&mut self) -> bool {
@@ -130,34 +177,54 @@ fn load_and_validate(
 }
 
 fn start_tunnel(
-    valid: ValidatedConfig,
+    mut valid: ValidatedConfig,
     apply_dns: bool,
     skip_routes: bool,
 ) -> Result<RunningTunnel, String> {
+    let started = Instant::now();
     let mtu = valid.summary().mtu;
-    let utun = Utun::create().map_err(|e| format!("utun creation failed: {e}"))?;
+    let utun = match Utun::create() {
+        Ok(u) => u,
+        Err(e) => {
+            valid.zeroize_keys();
+            return Err(format!("utun creation failed: {e}"));
+        }
+    };
     let ifname = utun.name().to_string();
-    let cleanup = match netcfg::configure(
+    // H1 journal-before-apply: netcfg builds the full cleanup plan
+    // (route del argv + DNS snapshot) and calls this callback BEFORE the
+    // first route/DNS/interface mutation. A crash at any point after the
+    // callback therefore leaves a journal covering every change.
+    let mut journal_written = false;
+    let cleanup = match netcfg::configure_with_journal(
         &ifname,
         valid.interface(),
         valid.peers(),
         skip_routes,
         !apply_dns,
+        |snapshot| {
+            let journal_state = journal::JournalState::from_snapshot(snapshot);
+            journal::write_journal(&journal_state)?;
+            journal_written = true;
+            Ok(())
+        },
     ) {
         Ok(c) => c,
         Err(e) => {
+            valid.zeroize_keys();
             drop(utun);
+            if journal_written {
+                // configure_with_journal already rolled back whatever it
+                // applied; drop the now-stale journal so startup recovery
+                // does not replay deletes for routes that never landed.
+                // If removal fails, keep the journal: replay is harmless.
+                if let Err(rem) = journal::remove_journal() {
+                    eprintln!("journal: remove after failed configure failed: {rem}");
+                }
+            }
             return Err(format!("network configuration failed: {e}"));
         }
     };
-    // Persist the non-secret cleanup state before starting the engine.
-    let journal_state = journal::JournalState::from_cleanup(&cleanup);
-    if let Err(e) = journal::write_journal(&journal_state) {
-        let mut cleanup = cleanup;
-        let _ = cleanup.cleanup();
-        drop(utun);
-        return Err(format!("state journal write failed: {e}"));
-    }
     let (iface_cfg, peers_cfg) = valid.into_parts();
     let engine = match engine::start(utun, iface_cfg, peers_cfg) {
         Ok(e) => e,
@@ -174,11 +241,14 @@ fn start_tunnel(
             return Err(format!("engine start failed: {e}"));
         }
     };
+    let route_exec_ms = cleanup.route_exec_ms();
     Ok(RunningTunnel {
         engine: Some(engine),
         cleanup: Some(cleanup),
         iface: ifname,
         mtu,
+        connect_ms: started.elapsed().as_millis() as u64,
+        route_exec_ms,
     })
 }
 
@@ -311,10 +381,7 @@ fn perform_reconnect_attempt(
     }
 }
 
-fn handle_wake_reconnect(
-    state: &Arc<Mutex<HelperState>>,
-    stop: &AtomicBool,
-) -> ReconnectOutcome {
+fn handle_wake_reconnect(state: &Arc<Mutex<HelperState>>, stop: &AtomicBool) -> ReconnectOutcome {
     let (generation, old_tunnel, session) = {
         let mut guard = lock_state(state);
         if guard.state != TunnelState::Connected {
@@ -410,11 +477,31 @@ fn process_power_event(
     }
 }
 
+/// Serve-mode power dispatch (H6): wake reconnect runs on its own thread
+/// so the accept loop keeps accepting new connections (and existing
+/// client threads keep answering status/disconnect) for the whole
+/// settle+retry sequence instead of blocking for seconds. Concurrency
+/// guard: `handle_wake_reconnect` only proceeds on a Connected->Connecting
+/// transition under the state lock, so duplicate Wake events are Ignored.
+/// (`cmd_run` keeps the synchronous `process_power_event`: as a foreground
+/// CLI it must observe failure exit codes in its own loop.)
+fn dispatch_power_event_serve(state: &Arc<Mutex<HelperState>>, event: PowerEvent) {
+    match event {
+        PowerEvent::Sleep => eprintln!("helper: system will sleep"),
+        PowerEvent::Wake => {
+            let st = Arc::clone(state);
+            thread::spawn(move || {
+                let _ = handle_wake_reconnect(&st, &STOP);
+            });
+        }
+    }
+}
+
 fn print_run_status(state: &Arc<Mutex<HelperState>>) {
     let guard = lock_state(state);
     let stats = guard.stats();
     println!(
-        "status state={} iface={} rx_bytes={} tx_bytes={} handshake_age_s={}",
+        "status state={} iface={} rx_bytes={} tx_bytes={} handshake_age_s={} rx_dropped={} eagain_retries={} connect_ms={} route_exec_ms={}",
         if stats.handshake_age_s >= 0 {
             "connected"
         } else {
@@ -423,7 +510,11 @@ fn print_run_status(state: &Arc<Mutex<HelperState>>) {
         guard.iface.as_deref().unwrap_or("none"),
         stats.rx_bytes,
         stats.tx_bytes,
-        stats.handshake_age_s
+        stats.handshake_age_s,
+        stats.rx_dropped,
+        stats.eagain_retries,
+        stats.connect_ms,
+        stats.route_exec_ms
     );
 }
 
@@ -502,15 +593,10 @@ fn cmd_run(args: &[String]) -> i32 {
     let mut next_status = Instant::now() + Duration::from_secs(2);
     while !STOP.load(Ordering::SeqCst) {
         if let Some(m) = &monitor {
-            loop {
-                match m.try_recv() {
-                    Ok(ev) => {
-                        if process_power_event(&state, &STOP, ev) == ReconnectOutcome::Failed {
-                            exit_code = 1;
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok(ev) = m.try_recv() {
+                if process_power_event(&state, &STOP, ev) == ReconnectOutcome::Failed {
+                    exit_code = 1;
+                    break;
                 }
             }
         }
@@ -552,7 +638,7 @@ fn cmd_run(args: &[String]) -> i32 {
     exit_code
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TunnelState {
     Disconnected,
     Connecting,
@@ -593,9 +679,8 @@ impl HelperState {
             .as_ref()
             .map(|t| t.stats())
             .unwrap_or(EngineStats {
-                rx_bytes: 0,
-                tx_bytes: 0,
                 handshake_age_s: -1,
+                ..EngineStats::default()
             })
     }
 
@@ -611,28 +696,23 @@ impl HelperState {
     }
 }
 
-fn lock_state(
-    state: &Mutex<HelperState>,
-) -> std::sync::MutexGuard<'_, HelperState> {
+fn lock_state(state: &Mutex<HelperState>) -> std::sync::MutexGuard<'_, HelperState> {
     state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_json::Value {
-    let Some(mut b64) = req.config_b64.take() else {
+    let Some(b64) = req.config_b64.take() else {
         return ipc::error("connect requires config_b64");
     };
-    let decoded = match ipc::decode_config_b64(&b64) {
-        Ok(v) => {
-            wipe_string(&mut b64);
-            v
-        }
-        Err(e) => {
-            wipe_string(&mut b64);
-            return ipc::error(e);
-        }
+    // `b64` and `decoded` are Zeroizing wrappers (H2): both wipe on drop,
+    // so no manual wipe is needed on the success or error paths below.
+    let decoded = match ipc::decode_config_b64_secret(&b64) {
+        Ok(v) => v,
+        Err(e) => return ipc::error(e),
     };
+    drop(b64);
     let mut config_bytes = decoded;
-    let text = match String::from_utf8(std::mem::take(&mut config_bytes)) {
+    let text = match String::from_utf8(std::mem::take(&mut *config_bytes)) {
         Ok(t) => t,
         Err(e) => {
             let mut bad = e.into_bytes();
@@ -640,7 +720,7 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
             return ipc::error("config is not valid UTF-8");
         }
     };
-    wipe_bytes(&mut config_bytes);
+    drop(config_bytes);
     // Keep the raw text in a wiping wrapper from the start so every error
     // path below (validation, override, active-tunnel rejection, start
     // failure) zeroizes it on drop.
@@ -649,8 +729,9 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
         Ok(v) => v,
         Err(e) => return ipc::error(e.to_string()),
     };
-    if let Some(list) = req.allowed_ips.as_deref() {
-        if let Err(e) = valid.apply_allowed_ips_override(list) {
+    if let Some(list) = req.allowed_ips.clone() {
+        if let Err(e) = valid.apply_allowed_ips_override(&list) {
+            valid.zeroize_keys();
             return ipc::error(e.to_string());
         }
     }
@@ -662,15 +743,34 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
         profile_name: None,
     };
 
-    let mut guard = lock_state(state);
-    if guard.state != TunnelState::Disconnected {
-        // During wake reconnect state is Connecting: reject new connects.
-        return ipc::error("tunnel is already active");
-    }
-    guard.generation = guard.generation.wrapping_add(1);
-    guard.state = TunnelState::Connecting;
+    // H6: claim the Connecting slot under the lock, then run the slow
+    // start WITHOUT holding it, so status/disconnect answer immediately
+    // during connect. A disconnect during Connecting bumps `generation`
+    // (see HelperState::disconnect); the finishing connect checks the
+    // generation under the lock and tears its tunnel back down if stale.
+    let generation = {
+        let mut guard = lock_state(state);
+        if guard.state != TunnelState::Disconnected {
+            // During wake reconnect state is Connecting: reject new connects.
+            valid.zeroize_keys();
+            return ipc::error("tunnel is already active");
+        }
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.state = TunnelState::Connecting;
+        guard.generation
+    };
     match start_tunnel(valid, apply_dns, false) {
-        Ok(tunnel) => {
+        Ok(mut tunnel) => {
+            let mut guard = lock_state(state);
+            if guard.generation != generation || guard.state != TunnelState::Connecting {
+                // Superseded by a disconnect (or another transition) while
+                // we were starting: undo everything we just applied.
+                drop(guard);
+                tunnel.stop();
+                drop(secret);
+                eprintln!("helper: connect superseded by disconnect; tunnel torn down");
+                return ipc::error("connect canceled by disconnect");
+            }
             let iface = tunnel.iface.clone();
             guard.iface = Some(iface.clone());
             guard.tunnel = Some(tunnel);
@@ -681,10 +781,14 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
             json!({"ok": true, "iface": iface})
         }
         Err(e) => {
-            guard.state = TunnelState::Disconnected;
-            guard.iface = None;
-            guard.session = None;
-            drop(guard);
+            {
+                let mut guard = lock_state(state);
+                if guard.generation == generation && guard.state == TunnelState::Connecting {
+                    guard.state = TunnelState::Disconnected;
+                    guard.iface = None;
+                    guard.session = None;
+                }
+            }
             drop(secret);
             eprintln!("helper: connect failed");
             ipc::error(e)
@@ -705,6 +809,10 @@ fn handle_request(state: &Arc<Mutex<HelperState>>, req: Request) -> serde_json::
                 "rx_bytes": stats.rx_bytes,
                 "tx_bytes": stats.tx_bytes,
                 "handshake_age_s": stats.handshake_age_s,
+                "rx_dropped": stats.rx_dropped,
+                "eagain_retries": stats.eagain_retries,
+                "connect_ms": stats.connect_ms,
+                "route_exec_ms": stats.route_exec_ms,
             })
         }
         "stats" => {
@@ -715,6 +823,10 @@ fn handle_request(state: &Arc<Mutex<HelperState>>, req: Request) -> serde_json::
                 "rx_bytes": stats.rx_bytes,
                 "tx_bytes": stats.tx_bytes,
                 "handshake_age_s": stats.handshake_age_s,
+                "rx_dropped": stats.rx_dropped,
+                "eagain_retries": stats.eagain_retries,
+                "connect_ms": stats.connect_ms,
+                "route_exec_ms": stats.route_exec_ms,
             })
         }
         "disconnect" => {
@@ -850,6 +962,23 @@ fn bind_unix_listener(path: &Path, allowed_uid: u32) -> io::Result<UnixListener>
     Ok(listener)
 }
 
+fn drain_fd(fd: libc::c_int) {
+    let mut buf = [0u8; 64];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if n == 0 || (n as usize) < buf.len() {
+            break;
+        }
+    }
+}
+
 fn cmd_serve(args: &[String]) -> i32 {
     let mut socket_path = "/var/run/amneziars-helper.sock".to_string();
     let mut allowed_uid: Option<u32> = None;
@@ -934,40 +1063,89 @@ fn cmd_serve(args: &[String]) -> i32 {
 
     let state = Arc::new(Mutex::new(HelperState::new()));
 
+    // H5: block in poll() on listener + power wake fd + signal pipe with
+    // no timeout. Every wakeup is a real event (new connection, power
+    // event, or termination signal), so idle wakeups drop to zero; the
+    // previous loop spun on nonblocking accept + 50 ms sleeps (~20/s).
+    // Signal races are safe: the handler's byte stays buffered in the
+    // pipe until consumed, so a signal before poll() still wakes it.
+    let listener_fd = listener.as_raw_fd();
     while !STOP.load(Ordering::SeqCst) {
-        if let Some(m) = &monitor {
-            match m.try_recv() {
-                Ok(ev) => {
-                    let _ = process_power_event(&state, &STOP, ev);
-                    continue;
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(3);
+        pfds.push(libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let wake_idx = match &monitor {
+            Some(m) => match m.wake_fd() {
+                Some(fd) => {
+                    pfds.push(libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    Some(pfds.len() - 1)
                 }
-                Err(_) => {}
+                None => None,
+            },
+            None => None,
+        };
+        let signal_fd = SIGNAL_WAKE_READER.load(Ordering::Relaxed);
+        let signal_idx = if signal_fd >= 0 {
+            pfds.push(libc::pollfd {
+                fd: signal_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            Some(pfds.len() - 1)
+        } else {
+            None
+        };
+
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            eprintln!("helper: poll error: {err}");
+            continue;
+        }
+        if let Some(i) = signal_idx {
+            if pfds[i].revents & libc::POLLIN != 0 {
+                drain_fd(signal_fd);
             }
         }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let st = state.clone();
-                thread::spawn(move || handle_client(stream, allowed_uid, st));
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(i) = wake_idx {
+            if pfds[i].revents & libc::POLLIN != 0 {
                 if let Some(m) = &monitor {
-                    match m.recv_timeout(Duration::from_millis(50)) {
-                        Ok(ev) => {
-                            let _ = process_power_event(&state, &STOP, ev);
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            thread::sleep(Duration::from_millis(50));
-                        }
+                    if let Some(fd) = m.wake_fd() {
+                        drain_fd(fd);
                     }
-                } else {
-                    thread::sleep(Duration::from_millis(50));
+                    while let Ok(ev) = m.try_recv() {
+                        dispatch_power_event_serve(&state, ev);
+                    }
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                eprintln!("helper: accept error: {e}");
-                thread::sleep(Duration::from_millis(100));
+        }
+        if pfds[0].revents & libc::POLLIN != 0 {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let st = state.clone();
+                        thread::spawn(move || handle_client(stream, allowed_uid, st));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        eprintln!("helper: accept error: {e}");
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1016,4 +1194,69 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_during_connecting_bumps_generation_and_status_answers() {
+        // H6: while a connect is in flight (state=Connecting, mutex NOT
+        // held by the connector), disconnect must take effect immediately
+        // and supersede the pending connect via the generation counter.
+        let state = Arc::new(Mutex::new(HelperState::new()));
+        let generation;
+        {
+            let mut guard = lock_state(&state);
+            guard.generation = guard.generation.wrapping_add(1);
+            generation = guard.generation;
+            guard.state = TunnelState::Connecting;
+        }
+        let req: Request = serde_json::from_str(r#"{"op":"disconnect"}"#).expect("req");
+        let resp = handle_request(&state, req);
+        assert_eq!(resp["ok"], json!(true));
+        {
+            let guard = lock_state(&state);
+            assert_eq!(guard.state, TunnelState::Disconnected);
+            assert_eq!(guard.generation, generation.wrapping_add(1));
+        }
+        // Status answers right away after the superseding disconnect.
+        let req: Request = serde_json::from_str(r#"{"op":"status"}"#).expect("req");
+        let resp = handle_request(&state, req);
+        assert_eq!(resp["state"], json!("disconnected"));
+        assert_eq!(resp["ok"], json!(true));
+    }
+
+    #[test]
+    fn wake_dispatch_on_disconnected_state_is_noop_and_returns() {
+        // H6: serve-mode dispatch spawns the reconnect thread instead of
+        // running it inline; on a disconnected helper the spawned attempt
+        // is Ignored (state only leaves Connected via the guarded
+        // transition), so state must remain Disconnected.
+        let state = Arc::new(Mutex::new(HelperState::new()));
+        dispatch_power_event_serve(&state, PowerEvent::Wake);
+        dispatch_power_event_serve(&state, PowerEvent::Sleep);
+        let guard = lock_state(&state);
+        assert_eq!(guard.state, TunnelState::Disconnected);
+    }
+
+    #[test]
+    fn status_and_stats_responses_include_h11_counters() {
+        let state = Arc::new(Mutex::new(HelperState::new()));
+        for op in ["status", "stats"] {
+            let req: Request =
+                serde_json::from_str(&format!(r#"{{"op":"{op}"}}"#)).expect("request");
+            let resp = handle_request(&state, req);
+            assert_eq!(resp["ok"], json!(true), "op={op}");
+            for field in [
+                "rx_dropped",
+                "eagain_retries",
+                "connect_ms",
+                "route_exec_ms",
+            ] {
+                assert_eq!(resp[field], json!(0), "op={op} field={field}");
+            }
+        }
+    }
 }

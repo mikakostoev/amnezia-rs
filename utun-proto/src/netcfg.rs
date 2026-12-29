@@ -2,18 +2,17 @@
 //!
 //! * Interface MTU/addresses/flags are applied directly with `ioctl`
 //!   (`SIOCSIFMTU`, `SIOCAIFADDR`, `SIOCAIFADDR_IN6`, `SIOCGIFFLAGS` /
-//!   `SIOCSIFFLAGS`) — no shell.
-//! * Routes use a documented prototype fallback: fixed-argv `Command` calls
-//!   to `/sbin/route` with typed/validated IP/CIDR/interface strings only.
-//!   Never a shell, never `/bin/sh -c`, never a config-supplied command.
-//! * DNS uses the documented prototype fallback: fixed-argv
-//!   `/usr/sbin/networksetup -setdnsservers <service> ...`, with the current
-//!   default network service discovered from the active default route
-//!   (`/sbin/route -n get default` for IPv4,
-//!   `/sbin/route -n get -inet6 default` for IPv6) and
-//!   `/usr/sbin/networksetup -listnetworkserviceorder` (maps device → service).
-//!   The original DNS servers are captured before changing and restored on
-//!   cleanup.
+//!   `SIOCSIFFLAGS`) on one reused socket — no shell.
+//! * Routes are applied natively over a PF_ROUTE socket
+//!   ([`crate::routesock`], H7) with fixed-argv `/sbin/route` calls as a
+//!   per-route fallback only. Never a shell, never `/bin/sh -c`, never a
+//!   config-supplied command; all inputs are typed/validated.
+//! * DNS is applied natively via SCDynamicStore ([`crate::dnsnative`])
+//!   with read-back verification and the fixed-argv
+//!   `/usr/sbin/networksetup` path as fallback. The default network
+//!   service is discovered from the active default route (native RTM_GET
+//!   first, `/sbin/route -n get` parsing as fallback). The original DNS
+//!   servers are captured before changing and restored on cleanup.
 //!
 //! The layout constants for the ioctl structs below were verified against the
 //! macOS 26.7.3 SDK headers with a small C probe (`sizeof(ifreq)=32`,
@@ -233,15 +232,13 @@ fn ioctl_ifreq(fd: c_int, request: c_ulong, req: &mut IfReq) -> io::Result<()> {
     }
 }
 
-pub fn set_mtu(ifname: &str, mtu: u32) -> io::Result<()> {
+fn set_mtu_fd(fd: c_int, ifname: &str, mtu: u32) -> io::Result<()> {
     if !(576..=65_535).contains(&mtu) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "MTU out of range",
         ));
     }
-    let fd = open_inet_socket()?;
-    let _guard = FdGuard(fd);
     let mut req = IfReq {
         ifr_name: c_name(ifname)?,
         ifr_data: [0; 16],
@@ -251,9 +248,13 @@ pub fn set_mtu(ifname: &str, mtu: u32) -> io::Result<()> {
     ioctl_ifreq(fd, SIOCSIFMTU, &mut req)
 }
 
-pub fn set_up(ifname: &str) -> io::Result<()> {
+pub fn set_mtu(ifname: &str, mtu: u32) -> io::Result<()> {
     let fd = open_inet_socket()?;
     let _guard = FdGuard(fd);
+    set_mtu_fd(fd, ifname, mtu)
+}
+
+fn set_up_fd(fd: c_int, ifname: &str) -> io::Result<()> {
     let mut req = IfReq {
         ifr_name: c_name(ifname)?,
         ifr_data: [0; 16],
@@ -267,9 +268,13 @@ pub fn set_up(ifname: &str) -> io::Result<()> {
     ioctl_ifreq(fd, SIOCSIFFLAGS, &mut req)
 }
 
-pub fn add_address_v4(ifname: &str, addr: Ipv4Addr, prefix: u8) -> io::Result<()> {
+pub fn set_up(ifname: &str) -> io::Result<()> {
     let fd = open_inet_socket()?;
     let _guard = FdGuard(fd);
+    set_up_fd(fd, ifname)
+}
+
+fn add_address_v4_fd(fd: c_int, ifname: &str, addr: Ipv4Addr, prefix: u8) -> io::Result<()> {
     let mask = prefix_mask_v4(prefix)?;
     let sa = v4_sockaddr(addr);
     let mut req = IfAliasReqIn {
@@ -280,7 +285,13 @@ pub fn add_address_v4(ifname: &str, addr: Ipv4Addr, prefix: u8) -> io::Result<()
         ifra_broadaddr: sa,
         ifra_mask: v4_sockaddr(mask),
     };
-    let rc = unsafe { libc::ioctl(fd, SIOCAIFADDR, &mut req as *mut IfAliasReqIn as *mut c_void) };
+    let rc = unsafe {
+        libc::ioctl(
+            fd,
+            SIOCAIFADDR,
+            &mut req as *mut IfAliasReqIn as *mut c_void,
+        )
+    };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -288,12 +299,13 @@ pub fn add_address_v4(ifname: &str, addr: Ipv4Addr, prefix: u8) -> io::Result<()
     }
 }
 
-pub fn add_address_v6(ifname: &str, addr: Ipv6Addr, prefix: u8) -> io::Result<()> {
-    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
+pub fn add_address_v4(ifname: &str, addr: Ipv4Addr, prefix: u8) -> io::Result<()> {
+    let fd = open_inet_socket()?;
     let _guard = FdGuard(fd);
+    add_address_v4_fd(fd, ifname, addr, prefix)
+}
+
+fn add_address_v6_fd(fd: c_int, ifname: &str, addr: Ipv6Addr, prefix: u8) -> io::Result<()> {
     let mask_bytes = prefix_mask_v6(prefix)?;
     let mask_addr = Ipv6Addr::from(mask_bytes);
     let mut req = In6AliasReq {
@@ -309,8 +321,13 @@ pub fn add_address_v6(ifname: &str, addr: Ipv6Addr, prefix: u8) -> io::Result<()
             ia6t_pltime: 0xffff_ffff,
         },
     };
-    let rc =
-        unsafe { libc::ioctl(fd, SIOCAIFADDR_IN6, &mut req as *mut In6AliasReq as *mut c_void) };
+    let rc = unsafe {
+        libc::ioctl(
+            fd,
+            SIOCAIFADDR_IN6,
+            &mut req as *mut In6AliasReq as *mut c_void,
+        )
+    };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -318,17 +335,42 @@ pub fn add_address_v6(ifname: &str, addr: Ipv6Addr, prefix: u8) -> io::Result<()
     }
 }
 
+fn open_inet6_socket() -> io::Result<c_int> {
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+pub fn add_address_v6(ifname: &str, addr: Ipv6Addr, prefix: u8) -> io::Result<()> {
+    let fd = open_inet6_socket()?;
+    let _guard = FdGuard(fd);
+    add_address_v6_fd(fd, ifname, addr, prefix)
+}
+
 /// Apply MTU, all configured interface addresses, and bring the link up.
+/// H7: one AF_INET socket (and lazily one AF_INET6 socket) is reused for
+/// every ioctl instead of socket-per-call.
 pub fn set_interface(ifname: &str, iface: &InterfaceConfig) -> io::Result<()> {
     validate_ifname(ifname)?;
-    set_mtu(ifname, iface.mtu)?;
+    let fd4 = open_inet_socket()?;
+    let _guard4 = FdGuard(fd4);
+    set_mtu_fd(fd4, ifname, iface.mtu)?;
+    let mut fd6_guard: Option<FdGuard> = None;
     for cidr in &iface.addresses {
         match cidr.address {
-            IpAddr::V4(v4) => add_address_v4(ifname, v4, cidr.prefix)?,
-            IpAddr::V6(v6) => add_address_v6(ifname, v6, cidr.prefix)?,
+            IpAddr::V4(v4) => add_address_v4_fd(fd4, ifname, v4, cidr.prefix)?,
+            IpAddr::V6(v6) => {
+                if fd6_guard.is_none() {
+                    fd6_guard = Some(FdGuard(open_inet6_socket()?));
+                }
+                let fd6 = fd6_guard.as_ref().expect("fd6 opened").0;
+                add_address_v6_fd(fd6, ifname, v6, cidr.prefix)?;
+            }
         }
     }
-    set_up(ifname)
+    set_up_fd(fd4, ifname)
 }
 
 // ---------------------------------------------------------------------------
@@ -367,7 +409,7 @@ pub(crate) fn run_fixed(program: &str, args: &[String]) -> io::Result<String> {
         } else {
             format!("{program} exited with status {code}: {stderr}")
         };
-        return Err(io::Error::new(io::ErrorKind::Other, detail));
+        return Err(io::Error::other(detail));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -441,10 +483,7 @@ pub fn parse_default_route_output(output: &str) -> io::Result<DefaultRoute> {
         }
     }
     let interface = interface.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "default route interface not found",
-        )
+        io::Error::new(io::ErrorKind::NotFound, "default route interface not found")
     })?;
     Ok(DefaultRoute {
         gateway,
@@ -455,11 +494,7 @@ pub fn parse_default_route_output(output: &str) -> io::Result<DefaultRoute> {
 
 fn default_route_lookup_args(family: IpFamily) -> Vec<String> {
     match family {
-        IpFamily::V4 => vec![
-            "-n".to_string(),
-            "get".to_string(),
-            "default".to_string(),
-        ],
+        IpFamily::V4 => vec!["-n".to_string(), "get".to_string(), "default".to_string()],
         IpFamily::V6 => vec![
             "-n".to_string(),
             "get".to_string(),
@@ -480,82 +515,33 @@ pub fn get_default_route() -> io::Result<DefaultRoute> {
 /// (non-zero exit) returns a clear "no IPv6 default route found" error so the
 /// caller can fail connect instead of installing an incorrect interface route.
 pub fn get_default_route_for(family: IpFamily) -> io::Result<DefaultRoute> {
+    // H7: native RTM_GET first; fixed-argv `/sbin/route -n get` parsing
+    // below remains as the fallback for any native failure.
+    if let Ok(mut sock) = crate::routesock::RouteSocket::open() {
+        if let Ok(route) = sock.get_default_route(family) {
+            return Ok(route);
+        }
+    }
     let out = match run_fixed("/sbin/route", &default_route_lookup_args(family)) {
         Ok(out) => out,
         Err(e) => {
             return Err(match family {
                 IpFamily::V4 => e,
-                IpFamily::V6 => {
-                    io::Error::new(e.kind(), "no IPv6 default route found")
-                }
+                IpFamily::V6 => io::Error::new(e.kind(), "no IPv6 default route found"),
             });
         }
     };
     parse_default_route_output(&out).map_err(|e| match family {
         IpFamily::V4 => e,
-        IpFamily::V6 => io::Error::new(
-            e.kind(),
-            format!("invalid IPv6 default route: {e}"),
-        ),
+        IpFamily::V6 => io::Error::new(e.kind(), format!("invalid IPv6 default route: {e}")),
     })
 }
 
-/// Gateway string for fixed-argv `/sbin/route` calls. Link-local IPv6
-/// gateways always carry an interface scope; fall back to the route interface
-/// when the parsed output did not include a `%scope` suffix.
-fn gateway_argument(default: &DefaultRoute) -> io::Result<Option<String>> {
-    let Some(gw) = default.gateway else {
-        return Ok(None);
-    };
-    match gw {
-        IpAddr::V4(v4) => Ok(Some(v4.to_string())),
-        IpAddr::V6(v6) => {
-            let scope = if let Some(scope) = &default.gateway_scope {
-                validate_system_ifname(scope)?;
-                Some(scope.clone())
-            } else if is_link_local_v6(v6) {
-                validate_system_ifname(&default.interface)?;
-                Some(default.interface.clone())
-            } else {
-                None
-            };
-            Ok(Some(match scope {
-                Some(scope) => format!("{v6}%{scope}"),
-                None => v6.to_string(),
-            }))
-        }
-    }
-}
-
-struct RouteEntry {
-    program: &'static str,
-    del_args: Vec<String>,
-}
-
-fn add_route_entry(
-    program: &'static str,
-    add_args: Vec<String>,
-    del_args: Vec<String>,
-    cleanup: &mut NetCleanup,
-) -> io::Result<()> {
-    run_fixed(program, &add_args)?;
-    cleanup.routes.push(RouteEntry { program, del_args });
-    Ok(())
-}
-
-/// Build the exact fixed argv pairs for endpoint bypass. Delete argv mirrors
-/// add argv byte-for-byte. Endpoint IPs are typed `IpAddr` values (never
-/// bracketed text) and interface/scope names are validated.
-///
-/// IPv4 keeps the existing argv shape (`-n add -host <ip> -gateway <gw>` or
-/// `-interface <ifname>`). IPv6 adds `-inet6` after `add`/`delete`, uses a
-/// scoped link-local gateway (`fe80::...%en0`) when present, and falls back to
-/// `-interface <ifname>` only when the default route has no IP gateway
-/// (`link#N`).
-fn build_endpoint_host_route_args(
-    endpoint: IpAddr,
-    default: &DefaultRoute,
-) -> io::Result<(Vec<String>, Vec<String>)> {
+/// Build the structured endpoint bypass route. Endpoint IPs are typed
+/// `IpAddr` values and interface/scope names are validated. A link-local
+/// IPv6 gateway always carries its interface as scope; `gateway=None`
+/// encodes the `link#N` case (route via `interface` directly).
+fn build_endpoint_host_route(endpoint: IpAddr, default: &DefaultRoute) -> io::Result<PlannedRoute> {
     validate_system_ifname(&default.interface)?;
     if let Some(scope) = &default.gateway_scope {
         validate_system_ifname(scope)?;
@@ -578,42 +564,27 @@ fn build_endpoint_host_route_args(
             ));
         }
     }
-
-    let mut add = vec!["-n".to_string(), "add".to_string()];
-    let mut del = vec!["-n".to_string(), "delete".to_string()];
-    if endpoint.is_ipv6() {
-        add.push("-inet6".to_string());
-        del.push("-inet6".to_string());
-    }
-    add.push("-host".to_string());
-    add.push(endpoint.to_string());
-    del.push("-host".to_string());
-    del.push(endpoint.to_string());
-
-    match gateway_argument(default)? {
+    let (gateway, gateway_scope) = match default.gateway {
         Some(gw) => {
-            add.push("-gateway".to_string());
-            add.push(gw.clone());
-            del.push("-gateway".to_string());
-            del.push(gw);
+            let scope = if let Some(scope) = &default.gateway_scope {
+                Some(scope.clone())
+            } else if matches!(gw, IpAddr::V6(v6) if is_link_local_v6(v6)) {
+                Some(default.interface.clone())
+            } else {
+                None
+            };
+            (Some(gw), scope)
         }
-        None => {
-            add.push("-interface".to_string());
-            add.push(default.interface.clone());
-            del.push("-interface".to_string());
-            del.push(default.interface.clone());
-        }
-    }
-    Ok((add, del))
-}
-
-fn add_endpoint_host_route(
-    endpoint: IpAddr,
-    default: &DefaultRoute,
-    cleanup: &mut NetCleanup,
-) -> io::Result<()> {
-    let (add, del) = build_endpoint_host_route_args(endpoint, default)?;
-    add_route_entry("/sbin/route", add, del, cleanup)
+        None => (None, None),
+    };
+    Ok(PlannedRoute {
+        destination: endpoint,
+        prefix: if endpoint.is_ipv4() { 32 } else { 128 },
+        gateway,
+        gateway_scope,
+        interface: default.interface.clone(),
+        host: true,
+    })
 }
 
 /// Expand a `/0` default route into two `/1` routes so the existing system
@@ -640,35 +611,101 @@ fn expanded_cidrs(cidr: &Cidr) -> Vec<Cidr> {
         .collect()
 }
 
-/// Build add/delete argv for a single non-`/0` CIDR route. IPv6 routes carry
-/// `-inet6` in both add and delete argv.
-fn build_cidr_route_args(cidr: &Cidr, ifname: &str) -> io::Result<(Vec<String>, Vec<String>)> {
+/// Build a structured CIDR route via the tunnel interface.
+fn build_cidr_route(cidr: &Cidr, ifname: &str) -> io::Result<PlannedRoute> {
     validate_ifname(ifname)?;
-    let cidr_text = format!("{}/{}", cidr.address, cidr.prefix);
-    let mut add = vec!["-n".to_string(), "add".to_string()];
-    let mut del = vec!["-n".to_string(), "delete".to_string()];
-    if cidr.address.is_ipv6() {
-        add.push("-inet6".to_string());
-        del.push("-inet6".to_string());
-    }
-    add.push("-net".to_string());
-    add.push(cidr_text.clone());
-    add.push("-interface".to_string());
-    add.push(ifname.to_string());
-    del.push("-net".to_string());
-    del.push(cidr_text);
-    del.push("-interface".to_string());
-    del.push(ifname.to_string());
-    Ok((add, del))
+    Ok(PlannedRoute {
+        destination: cidr.address,
+        prefix: cidr.prefix,
+        gateway: None,
+        gateway_scope: None,
+        interface: ifname.to_string(),
+        host: false,
+    })
 }
 
-fn add_cidr_route(cidr: &Cidr, ifname: &str, cleanup: &mut NetCleanup) -> io::Result<()> {
-    validate_ifname(ifname)?;
-    for route_cidr in expanded_cidrs(cidr) {
-        let (add, del) = build_cidr_route_args(&route_cidr, ifname)?;
-        add_route_entry("/sbin/route", add, del, cleanup)?;
+/// Fixed-argv `/sbin/route` add args derived from a planned route
+/// (exec fallback for the native PF_ROUTE socket, H7; also used by
+/// journal-replay tests). IPv6 carries `-inet6`; scoped link-local
+/// gateways render as `<gw>%<scope>`.
+pub fn route_add_argv(route: &PlannedRoute) -> Vec<String> {
+    route_argv(route, true)
+}
+
+/// Fixed-argv `/sbin/route` delete args derived from a planned route.
+pub fn route_delete_argv(route: &PlannedRoute) -> Vec<String> {
+    route_argv(route, false)
+}
+
+/// Delete routes in reverse order: native PF_ROUTE first, fixed-argv
+/// `/sbin/route` fallback per route. Returns one
+/// `route cleanup failed: ...` message per route both paths failed on.
+pub fn delete_routes_or_fallback(routes: &[PlannedRoute]) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut sock = crate::routesock::RouteSocket::open().ok();
+    for route in routes.iter().rev() {
+        let native_ok = match sock.as_mut() {
+            Some(s) => s.delete_route(route).is_ok(),
+            None => false,
+        };
+        if native_ok {
+            continue;
+        }
+        let args = route_delete_argv(route);
+        if let Err(e) = run_fixed("/sbin/route", &args) {
+            errors.push(format!("route cleanup failed: {e}"));
+        }
     }
-    Ok(())
+    errors
+}
+
+fn add_route_native_or_fallback(
+    sock: &mut Option<crate::routesock::RouteSocket>,
+    route: &PlannedRoute,
+) -> io::Result<()> {
+    if let Some(s) = sock.as_mut() {
+        if s.add_route(route).is_ok() {
+            return Ok(());
+        }
+    }
+    run_fixed("/sbin/route", &route_add_argv(route)).map(|_| ())
+}
+
+fn route_argv(route: &PlannedRoute, add: bool) -> Vec<String> {
+    let mut v = vec![
+        "-n".to_string(),
+        if add {
+            "add".to_string()
+        } else {
+            "delete".to_string()
+        },
+    ];
+    if route.destination.is_ipv6() {
+        v.push("-inet6".to_string());
+    }
+    if route.host {
+        v.push("-host".to_string());
+        v.push(route.destination.to_string());
+        match &route.gateway {
+            Some(gw) => {
+                v.push("-gateway".to_string());
+                v.push(match &route.gateway_scope {
+                    Some(scope) => format!("{gw}%{scope}"),
+                    None => gw.to_string(),
+                });
+            }
+            None => {
+                v.push("-interface".to_string());
+                v.push(route.interface.clone());
+            }
+        }
+    } else {
+        v.push("-net".to_string());
+        v.push(format!("{}/{}", route.destination, route.prefix));
+        v.push("-interface".to_string());
+        v.push(route.interface.clone());
+    }
+    v
 }
 
 // ---------------------------------------------------------------------------
@@ -748,6 +785,11 @@ pub fn parse_hardwareports_output(output: &str, device: &str) -> io::Result<Stri
 
 fn default_service_for_interface(device: &str) -> io::Result<String> {
     validate_system_ifname(device)?;
+    // H7: native service discovery by BSD device name first.
+    if let Ok(name) = crate::dnsnative::service_name_for_device(device) {
+        validate_service_name(&name)?;
+        return Ok(name);
+    }
     // Preferred: -listnetworkserviceorder maps each configured service name to
     // its Device (and Hardware Port). Fall back to -listallhardwareports if
     // service order output is unavailable/unparseable.
@@ -789,7 +831,7 @@ pub fn parse_dns_servers_output(output: &str) -> io::Result<Vec<IpAddr>> {
     Ok(servers)
 }
 
-fn get_dns_servers(service: &str) -> io::Result<Vec<IpAddr>> {
+fn get_dns_servers_networksetup(service: &str) -> io::Result<Vec<IpAddr>> {
     validate_service_name(service)?;
     let out = run_fixed(
         "/usr/sbin/networksetup",
@@ -798,7 +840,16 @@ fn get_dns_servers(service: &str) -> io::Result<Vec<IpAddr>> {
     parse_dns_servers_output(&out)
 }
 
-fn set_dns_servers(service: &str, servers: &[IpAddr]) -> io::Result<()> {
+/// DNS read: native DynamicStore first, networksetup fallback (H7).
+fn get_dns_servers(service: &str) -> io::Result<Vec<IpAddr>> {
+    validate_service_name(service)?;
+    match crate::dnsnative::get_dns_servers_native(service) {
+        Ok(servers) => Ok(servers),
+        Err(_) => get_dns_servers_networksetup(service),
+    }
+}
+
+fn set_dns_servers_networksetup(service: &str, servers: &[IpAddr]) -> io::Result<()> {
     validate_service_name(service)?;
     let mut args = vec!["-setdnsservers".to_string(), service.to_string()];
     if servers.is_empty() {
@@ -811,6 +862,24 @@ fn set_dns_servers(service: &str, servers: &[IpAddr]) -> io::Result<()> {
     run_fixed("/usr/sbin/networksetup", &args).map(|_| ())
 }
 
+/// DNS write: native DynamicStore with read-back verification first,
+/// networksetup fallback on any native error (H7). Empty lists always
+/// take the networksetup `Empty` path (native module rejects them).
+fn set_dns_servers(service: &str, servers: &[IpAddr]) -> io::Result<()> {
+    validate_service_name(service)?;
+    if !servers.is_empty() && crate::dnsnative::set_dns_servers_native(service, servers).is_ok() {
+        return Ok(());
+    }
+    set_dns_servers_networksetup(service, servers)
+}
+
+/// Restore DNS for a service (journal replay + cleanup): native-first
+/// dispatch above; empty originals clear explicit servers via
+/// networksetup.
+pub fn restore_dns_servers(service: &str, servers: &[IpAddr]) -> io::Result<()> {
+    set_dns_servers(service, servers)
+}
+
 pub struct DnsGuard {
     service: String,
     original: Vec<IpAddr>,
@@ -818,17 +887,19 @@ pub struct DnsGuard {
 }
 
 impl DnsGuard {
-    fn apply_for_interface(device: &str, servers: &[IpAddr]) -> io::Result<Option<Self>> {
+    /// Read-only DNS plan for journal-before-apply (H1): discover the
+    /// service and snapshot its current servers WITHOUT changing anything.
+    /// `servers` is the desired set (empty means no DNS change).
+    fn plan_for_interface(device: &str, servers: &[IpAddr]) -> io::Result<Option<DnsCleanupPlan>> {
         if servers.is_empty() {
             return Ok(None);
         }
         let service = default_service_for_interface(device)?;
         let original = get_dns_servers(&service)?;
-        set_dns_servers(&service, servers)?;
-        Ok(Some(DnsGuard {
+        Ok(Some(DnsCleanupPlan {
             service,
-            original,
-            applied: true,
+            original_servers: original,
+            desired_servers: servers.to_vec(),
         }))
     }
 
@@ -856,18 +927,102 @@ pub struct DnsSnapshot {
 }
 
 /// Non-secret network cleanup snapshot for crash recovery. Contains only the
-/// utun name, route deletion argv arrays, and original DNS state.
+/// utun name, structured planned routes, and original DNS state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetCleanupSnapshot {
     pub ifname: String,
-    pub route_del_args: Vec<Vec<String>>,
+    pub routes: Vec<PlannedRoute>,
     pub dns: Option<DnsSnapshot>,
 }
 
+/// One planned route (H7: structured data for the native PF_ROUTE socket;
+/// fixed `/sbin/route` argv is derived from it only as an exec fallback).
+/// `host=true` is an endpoint bypass route (prefix is the host max);
+/// otherwise `gateway` is `None` and the route points via `interface`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedRoute {
+    pub destination: IpAddr,
+    pub prefix: u8,
+    pub gateway: Option<IpAddr>,
+    pub gateway_scope: Option<String>,
+    pub interface: String,
+    pub host: bool,
+}
+
+/// Planned DNS change: service, servers to restore on cleanup, servers to apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsCleanupPlan {
+    pub service: String,
+    pub original_servers: Vec<IpAddr>,
+    pub desired_servers: Vec<IpAddr>,
+}
+
+/// Full cleanup plan built BEFORE any mutation (H1 journal-before-apply).
+/// Building a plan is pure with respect to system state: callers pass in
+/// already-resolved default routes / DNS snapshots, so no `route add` or
+/// `networksetup -setdnsservers` has run yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetCleanupPlan {
+    pub ifname: String,
+    pub routes: Vec<PlannedRoute>,
+    pub dns: Option<DnsCleanupPlan>,
+}
+
+impl NetCleanupPlan {
+    /// Secret-free snapshot persisted in the crash-recovery journal.
+    pub fn snapshot(&self) -> NetCleanupSnapshot {
+        NetCleanupSnapshot {
+            ifname: self.ifname.clone(),
+            routes: self.routes.clone(),
+            dns: self.dns.as_ref().map(|d| DnsSnapshot {
+                service: d.service.clone(),
+                original_servers: d.original_servers.clone(),
+            }),
+        }
+    }
+}
+
+/// Build the full route+DNS cleanup plan from pre-resolved inputs.
+///
+/// Pure: performs no exec, no ioctl, no mutation. `endpoint` and
+/// `allowed_ips` are ignored when `endpoint` is `None` (skip-routes mode).
+/// Route order matches apply order: endpoint bypass first, then CIDR
+/// routes (with `/0` expanded to `/1` halves) in config order.
+pub fn build_cleanup_plan(
+    ifname: &str,
+    endpoint: Option<IpAddr>,
+    endpoint_default: Option<&DefaultRoute>,
+    allowed_ips: &[Cidr],
+    dns: Option<DnsCleanupPlan>,
+) -> io::Result<NetCleanupPlan> {
+    validate_ifname(ifname)?;
+    if let Some(d) = &dns {
+        validate_service_name(&d.service)?;
+    }
+    let mut routes = Vec::new();
+    if let Some(endpoint) = endpoint {
+        let default =
+            endpoint_default.ok_or_else(|| io::Error::other("missing original default route"))?;
+        routes.push(build_endpoint_host_route(endpoint, default)?);
+        for cidr in allowed_ips {
+            for route_cidr in expanded_cidrs(cidr) {
+                routes.push(build_cidr_route(&route_cidr, ifname)?);
+            }
+        }
+    }
+    Ok(NetCleanupPlan {
+        ifname: ifname.to_string(),
+        routes,
+        dns,
+    })
+}
+
 pub struct NetCleanup {
-    routes: Vec<RouteEntry>,
+    routes: Vec<PlannedRoute>,
     dns: Option<DnsGuard>,
     ifname: String,
+    /// H11: cumulative wall time of `route add` exec calls during apply.
+    route_exec_ms: u64,
 }
 
 impl NetCleanup {
@@ -875,16 +1030,15 @@ impl NetCleanup {
         &self.ifname
     }
 
-    /// Cleanup data for the crash-recovery journal. Never includes config,
-    /// keys, or peer data beyond endpoint/gateway IPs already present in route
-    /// deletion argv. Only fixed `/sbin/route` entries and applied DNS are kept.
+    /// H11 counter: milliseconds spent in route-add exec calls.
+    pub fn route_exec_ms(&self) -> u64 {
+        self.route_exec_ms
+    }
+
+    /// Cleanup data for the crash-recovery journal. Never includes config
+    /// or key material: only structured routes and applied DNS state.
     pub fn snapshot(&self) -> NetCleanupSnapshot {
-        let route_del_args = self
-            .routes
-            .iter()
-            .filter(|entry| entry.program == "/sbin/route")
-            .map(|entry| entry.del_args.clone())
-            .collect();
+        let routes = self.routes.clone();
         let dns = self.dns.as_ref().and_then(|guard| {
             if guard.applied {
                 Some(DnsSnapshot {
@@ -897,7 +1051,7 @@ impl NetCleanup {
         });
         NetCleanupSnapshot {
             ifname: self.ifname.clone(),
-            route_del_args,
+            routes,
             dns,
         }
     }
@@ -906,11 +1060,8 @@ impl NetCleanup {
     /// non-fatal cleanup error messages (no secrets).
     pub fn cleanup(&mut self) -> Vec<String> {
         let mut errors = Vec::new();
-        for entry in self.routes.drain(..).rev() {
-            if let Err(e) = run_fixed(entry.program, &entry.del_args) {
-                errors.push(format!("route cleanup failed: {e}"));
-            }
-        }
+        let drained: Vec<PlannedRoute> = std::mem::take(&mut self.routes);
+        errors.extend(delete_routes_or_fallback(&drained));
         if let Some(mut dns) = self.dns.take() {
             errors.extend(dns.restore());
         }
@@ -933,14 +1084,38 @@ pub fn configure(
     skip_routes: bool,
     skip_dns: bool,
 ) -> io::Result<NetCleanup> {
-    validate_ifname(ifname)?;
-    set_interface(ifname, iface)?;
+    configure_with_journal(ifname, iface, peers, skip_routes, skip_dns, |_| Ok(()))
+}
 
-    let mut cleanup = NetCleanup {
-        routes: Vec::new(),
-        dns: None,
-        ifname: ifname.to_string(),
-    };
+/// Apply interface config, routes, and DNS with journal-before-apply (H1).
+///
+/// Phases:
+/// 1. Read-only resolution: endpoint, default routes, DNS service +
+///    original-servers snapshot. No system state is mutated yet, so any
+///    error here leaves nothing to roll back.
+/// 2. `before_apply(&plan.snapshot())` runs BEFORE the first mutation
+///    (interface ioctl, `route add`, DNS set). The production callback
+///    persists the crash-recovery journal; if it fails, nothing was applied.
+///    A crash at any later point therefore always finds a journal that
+///    already covers every route/DNS change this call may have made
+///    (deleting a not-yet-added route on replay is a harmless no-op error).
+/// 3. Apply: interface, planned routes in order, planned DNS. On error,
+///    everything applied so far is rolled back; the caller owns removing
+///    the journal written in phase 2 (only after rollback succeeded).
+///
+/// The caller still owns the utun fd and should close it on error.
+pub fn configure_with_journal<F>(
+    ifname: &str,
+    iface: &InterfaceConfig,
+    peers: &[PeerConfig],
+    skip_routes: bool,
+    skip_dns: bool,
+    mut before_apply: F,
+) -> io::Result<NetCleanup>
+where
+    F: FnMut(&NetCleanupSnapshot) -> io::Result<()>,
+{
+    validate_ifname(ifname)?;
 
     let dns_needed = !skip_dns && !iface.dns_servers.is_empty();
 
@@ -948,14 +1123,12 @@ pub fn configure(
     // lookup uses the endpoint's address family (IPv4 vs IPv6).
     let endpoint: Option<SocketAddr> = if !skip_routes {
         let Some(peer) = peers.first() else {
-            cleanup.cleanup();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "no peer configured",
             ));
         };
         let Some(ep) = peer.endpoint else {
-            cleanup.cleanup();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "no peer endpoint configured",
@@ -976,13 +1149,7 @@ pub fn configure(
 
     // Default route for endpoint exclusion: must match the endpoint family.
     let endpoint_default = match endpoint_family {
-        Some(family) => match get_default_route_for(family) {
-            Ok(route) => Some(route),
-            Err(e) => {
-                cleanup.cleanup();
-                return Err(e);
-            }
-        },
+        Some(family) => Some(get_default_route_for(family)?),
         None => None,
     };
 
@@ -998,7 +1165,6 @@ pub fn configure(
                 Err(_) => match get_default_route_for(IpFamily::V6) {
                     Ok(route) => Some(route),
                     Err(e) => {
-                        cleanup.cleanup();
                         return Err(io::Error::new(
                             e.kind(),
                             format!("no default route found for DNS: {e}"),
@@ -1011,51 +1177,68 @@ pub fn configure(
         None
     };
 
-    if !skip_routes {
-        let endpoint = endpoint.expect("endpoint resolved when routes are enabled");
-        let default = match endpoint_default.as_ref() {
-            Some(d) => d,
-            None => {
-                cleanup.cleanup();
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "missing original default route",
-                ));
-            }
-        };
-        let peer = &peers[0];
-        // Endpoint bypass MUST be installed before the default route.
-        if let Err(e) = add_endpoint_host_route(endpoint.ip(), default, &mut cleanup) {
+    // DNS plan: read-only discovery + snapshot of the original servers.
+    // Nothing is changed yet (H1).
+    let dns_plan = if dns_needed {
+        let default = dns_default
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing original default route for DNS"))?;
+        DnsGuard::plan_for_interface(&default.interface, &iface.dns_servers)?
+    } else {
+        None
+    };
+
+    let allowed_ips: &[Cidr] = if skip_routes {
+        &[]
+    } else {
+        &peers[0].allowed_ips
+    };
+    let plan = build_cleanup_plan(
+        ifname,
+        endpoint.map(|ep| ep.ip()),
+        endpoint_default.as_ref(),
+        allowed_ips,
+        dns_plan,
+    )?;
+
+    // H1: persist the journal BEFORE the first mutation below. If the
+    // callback fails, no route/DNS/interface state has been touched.
+    before_apply(&plan.snapshot())?;
+
+    // ---- Apply phase: first mutation happens here. ----
+    set_interface(ifname, iface)?;
+
+    let mut cleanup = NetCleanup {
+        routes: Vec::new(),
+        dns: None,
+        ifname: ifname.to_string(),
+        route_exec_ms: 0,
+    };
+
+    // Planned routes in apply order (endpoint bypass first), via one
+    // reused PF_ROUTE socket with per-route exec fallback (H7).
+    let mut route_sock = crate::routesock::RouteSocket::open().ok();
+    for route in &plan.routes {
+        let route_started = std::time::Instant::now();
+        let route_result = add_route_native_or_fallback(&mut route_sock, route);
+        cleanup.route_exec_ms += route_started.elapsed().as_millis() as u64;
+        if let Err(e) = route_result {
             cleanup.cleanup();
             return Err(e);
         }
-        for cidr in &peer.allowed_ips {
-            if let Err(e) = add_cidr_route(cidr, ifname, &mut cleanup) {
-                cleanup.cleanup();
-                return Err(e);
-            }
-        }
+        cleanup.routes.push(route.clone());
     }
 
-    if dns_needed {
-        let default = match dns_default.as_ref() {
-            Some(d) => d,
-            None => {
-                cleanup.cleanup();
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "missing original default route for DNS",
-                ));
-            }
-        };
-        match DnsGuard::apply_for_interface(&default.interface, &iface.dns_servers) {
-            Ok(Some(guard)) => cleanup.dns = Some(guard),
-            Ok(None) => {}
-            Err(e) => {
-                cleanup.cleanup();
-                return Err(e);
-            }
+    if let Some(dns) = &plan.dns {
+        if let Err(e) = set_dns_servers(&dns.service, &dns.desired_servers) {
+            cleanup.cleanup();
+            return Err(e);
         }
+        cleanup.dns = Some(DnsGuard {
+            service: dns.service.clone(),
+            original: dns.original_servers.clone(),
+            applied: true,
+        });
     }
 
     Ok(cleanup)
@@ -1152,7 +1335,10 @@ mod tests {
 
     #[test]
     fn default_route_lookup_argv_is_family_aware() {
-        assert_eq!(default_route_lookup_args(IpFamily::V4), strings(&["-n", "get", "default"]));
+        assert_eq!(
+            default_route_lookup_args(IpFamily::V4),
+            strings(&["-n", "get", "default"])
+        );
         assert_eq!(
             default_route_lookup_args(IpFamily::V6),
             strings(&["-n", "get", "-inet6", "default"])
@@ -1160,47 +1346,62 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_host_route_argv_v4_unchanged() {
+    fn endpoint_host_route_v4_structured_and_argv() {
         let def = default_route(Some("192.0.2.1"), None, "en0");
-        let (add, del) = build_endpoint_host_route_args("198.51.100.7".parse().unwrap(), &def).unwrap();
-        let expected = strings(&[
-            "-n",
-            "add",
-            "-host",
-            "198.51.100.7",
-            "-gateway",
-            "192.0.2.1",
-        ]);
-        assert_eq!(add, expected);
-        let expected_del = strings(&[
-            "-n",
-            "delete",
-            "-host",
-            "198.51.100.7",
-            "-gateway",
-            "192.0.2.1",
-        ]);
-        assert_eq!(del, expected_del);
+        let route = build_endpoint_host_route("198.51.100.7".parse().unwrap(), &def).unwrap();
+        assert_eq!(route.destination, "198.51.100.7".parse::<IpAddr>().unwrap());
+        assert_eq!(route.prefix, 32);
+        assert_eq!(route.gateway, Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(route.gateway_scope, None);
+        assert_eq!(route.interface, "en0");
+        assert!(route.host);
+        assert_eq!(
+            route_add_argv(&route),
+            strings(&[
+                "-n",
+                "add",
+                "-host",
+                "198.51.100.7",
+                "-gateway",
+                "192.0.2.1"
+            ])
+        );
+        assert_eq!(
+            route_delete_argv(&route),
+            strings(&[
+                "-n",
+                "delete",
+                "-host",
+                "198.51.100.7",
+                "-gateway",
+                "192.0.2.1"
+            ])
+        );
 
         let link = default_route(None, None, "en1");
-        let (add, del) = build_endpoint_host_route_args("198.51.100.7".parse().unwrap(), &link).unwrap();
+        let route = build_endpoint_host_route("198.51.100.7".parse().unwrap(), &link).unwrap();
+        assert_eq!(route.gateway, None);
+        assert_eq!(route.interface, "en1");
         assert_eq!(
-            add,
+            route_add_argv(&route),
             strings(&["-n", "add", "-host", "198.51.100.7", "-interface", "en1"])
         );
         assert_eq!(
-            del,
+            route_delete_argv(&route),
             strings(&["-n", "delete", "-host", "198.51.100.7", "-interface", "en1"])
         );
     }
 
     #[test]
-    fn endpoint_host_route_argv_v6_variants() {
+    fn endpoint_host_route_v6_structured_and_argv() {
         let endpoint: IpAddr = "2001:db8::2".parse().unwrap();
         let global = default_route(Some("2001:db8::1"), None, "en0");
-        let (add, del) = build_endpoint_host_route_args(endpoint, &global).unwrap();
+        let route = build_endpoint_host_route(endpoint, &global).unwrap();
+        assert_eq!(route.prefix, 128);
+        assert_eq!(route.gateway, Some("2001:db8::1".parse().unwrap()));
+        assert_eq!(route.gateway_scope, None);
         assert_eq!(
-            add,
+            route_add_argv(&route),
             strings(&[
                 "-n",
                 "add",
@@ -1208,11 +1409,11 @@ mod tests {
                 "-host",
                 "2001:db8::2",
                 "-gateway",
-                "2001:db8::1",
+                "2001:db8::1"
             ])
         );
         assert_eq!(
-            del,
+            route_delete_argv(&route),
             strings(&[
                 "-n",
                 "delete",
@@ -1220,18 +1421,15 @@ mod tests {
                 "-host",
                 "2001:db8::2",
                 "-gateway",
-                "2001:db8::1",
+                "2001:db8::1"
             ])
         );
 
-        let scoped = default_route(
-            Some("fe80::c2b3:c8ff:fed7:836a"),
-            Some("en0"),
-            "en0",
-        );
-        let (add, del) = build_endpoint_host_route_args(endpoint, &scoped).unwrap();
+        let scoped = default_route(Some("fe80::c2b3:c8ff:fed7:836a"), Some("en0"), "en0");
+        let route = build_endpoint_host_route(endpoint, &scoped).unwrap();
+        assert_eq!(route.gateway_scope.as_deref(), Some("en0"));
         assert_eq!(
-            add,
+            route_add_argv(&route),
             strings(&[
                 "-n",
                 "add",
@@ -1243,7 +1441,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            del,
+            route_delete_argv(&route),
             strings(&[
                 "-n",
                 "delete",
@@ -1255,19 +1453,16 @@ mod tests {
             ])
         );
 
-        // Link-local gateway without parsed scope falls back to interface scope.
-        let unscoped = default_route(
-            Some("fe80::c2b3:c8ff:fed7:836a"),
-            None,
-            "en2",
-        );
-        let (add, _) = build_endpoint_host_route_args(endpoint, &unscoped).unwrap();
-        assert_eq!(add[6], "fe80::c2b3:c8ff:fed7:836a%en2");
+        let unscoped = default_route(Some("fe80::c2b3:c8ff:fed7:836a"), None, "en2");
+        let route = build_endpoint_host_route(endpoint, &unscoped).unwrap();
+        assert_eq!(route.gateway_scope.as_deref(), Some("en2"));
+        assert_eq!(route_add_argv(&route)[6], "fe80::c2b3:c8ff:fed7:836a%en2");
 
         let link = default_route(None, None, "en1");
-        let (add, del) = build_endpoint_host_route_args(endpoint, &link).unwrap();
+        let route = build_endpoint_host_route(endpoint, &link).unwrap();
+        assert_eq!(route.gateway, None);
         assert_eq!(
-            add,
+            route_add_argv(&route),
             strings(&[
                 "-n",
                 "add",
@@ -1275,11 +1470,11 @@ mod tests {
                 "-host",
                 "2001:db8::2",
                 "-interface",
-                "en1",
+                "en1"
             ])
         );
         assert_eq!(
-            del,
+            route_delete_argv(&route),
             strings(&[
                 "-n",
                 "delete",
@@ -1287,7 +1482,7 @@ mod tests {
                 "-host",
                 "2001:db8::2",
                 "-interface",
-                "en1",
+                "en1"
             ])
         );
     }
@@ -1295,13 +1490,13 @@ mod tests {
     #[test]
     fn endpoint_host_route_rejects_bad_inputs() {
         let link = default_route(None, None, "en0;rm");
-        assert!(build_endpoint_host_route_args("2001:db8::2".parse().unwrap(), &link).is_err());
+        assert!(build_endpoint_host_route("2001:db8::2".parse().unwrap(), &link).is_err());
 
         let link_ok = default_route(None, None, "en0");
-        assert!(build_endpoint_host_route_args("fe80::1".parse().unwrap(), &link_ok).is_err());
+        assert!(build_endpoint_host_route("fe80::1".parse().unwrap(), &link_ok).is_err());
 
         let v4_default_with_v6_endpoint = default_route(Some("192.0.2.1"), None, "en0");
-        assert!(build_endpoint_host_route_args(
+        assert!(build_endpoint_host_route(
             "2001:db8::2".parse().unwrap(),
             &v4_default_with_v6_endpoint
         )
@@ -1309,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_cidr_routes_include_inet6_on_add_and_delete() {
+    fn cidr_routes_structured_and_argv() {
         let v6_default = Cidr {
             address: IpAddr::V6(Ipv6Addr::from(0u128)),
             prefix: 0,
@@ -1321,7 +1516,13 @@ mod tests {
         assert_eq!(halves[1].address.to_string(), "8000::");
         assert_eq!(halves[1].prefix, 1);
         for half in halves {
-            let (add, del) = build_cidr_route_args(&half, "utun4").unwrap();
+            let route = build_cidr_route(&half, "utun4").unwrap();
+            assert!(!route.host);
+            assert_eq!(route.gateway, None);
+            assert_eq!(route.interface, "utun4");
+            assert_eq!(route.prefix, 1);
+            let add = route_add_argv(&route);
+            let del = route_delete_argv(&route);
             assert!(add.contains(&"-inet6".to_string()));
             assert!(del.contains(&"-inet6".to_string()));
             assert_eq!(add[2], "-inet6");
@@ -1329,9 +1530,11 @@ mod tests {
         }
 
         let v6 = Cidr::try_from_string("2001:db8::/32").unwrap();
-        let (add, del) = build_cidr_route_args(&v6, "utun4").unwrap();
+        let route = build_cidr_route(&v6, "utun4").unwrap();
+        assert_eq!(route.destination, "2001:db8::".parse::<IpAddr>().unwrap());
+        assert_eq!(route.prefix, 32);
         assert_eq!(
-            add,
+            route_add_argv(&route),
             strings(&[
                 "-n",
                 "add",
@@ -1339,11 +1542,11 @@ mod tests {
                 "-net",
                 "2001:db8::/32",
                 "-interface",
-                "utun4",
+                "utun4"
             ])
         );
         assert_eq!(
-            del,
+            route_delete_argv(&route),
             strings(&[
                 "-n",
                 "delete",
@@ -1351,7 +1554,7 @@ mod tests {
                 "-net",
                 "2001:db8::/32",
                 "-interface",
-                "utun4",
+                "utun4"
             ])
         );
 
@@ -1360,9 +1563,9 @@ mod tests {
         assert_eq!(halves[0].address.to_string(), "0.0.0.0");
         assert_eq!(halves[1].address.to_string(), "128.0.0.0");
         let v4 = Cidr::try_from_string("192.0.2.0/24").unwrap();
-        let (add, del) = build_cidr_route_args(&v4, "utun4").unwrap();
-        assert!(!add.contains(&"-inet6".to_string()));
-        assert!(!del.contains(&"-inet6".to_string()));
+        let route = build_cidr_route(&v4, "utun4").unwrap();
+        assert!(!route_add_argv(&route).contains(&"-inet6".to_string()));
+        assert!(!route_delete_argv(&route).contains(&"-inet6".to_string()));
     }
 
     #[test]

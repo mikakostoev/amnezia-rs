@@ -1,16 +1,25 @@
 #!/bin/bash
 # AmneziaRust one-command installer (macOS).
 #
-# Usage:
-#   curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/main/scripts/install.sh | bash
+# Usage (H3: pinned to a specific commit, not a moving branch):
+#   curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/23b6d44a926c5200bd360c9c6d95bcd6e67098f2/scripts/install.sh | bash
 #   ./scripts/install.sh [--dir PATH] [--no-helper] [--no-open] [--uninstall]
 #
 # Environment:
 #   AMNEZIARS_REPO       GitHub "owner/repo" (default: mikakostoev/amnezia-rs)
-#   AMNEZIARS_BRANCH     branch to download (default: main)
+#   AMNEZIARS_REF        commit/tag to download (default: PINNED_COMMIT below;
+#                        AMNEZIARS_BRANCH is accepted as a legacy alias)
+#   AMNEZIARS_ARCHIVE_SHA256  expected sha256 of the downloaded archive.
+#                        Required for any non-default ref/URL unless
+#                        AMNEZIARS_ALLOW_UNPINNED=1 is set explicitly.
+#   AMNEZIARS_ALLOW_UNPINNED=1  accept an unverified archive (loud warning)
 #   AMNEZIARS_ARCHIVE_URL override source tarball URL (for mirrors/tests)
 #   AMNEZIARS_INSTALL_DIR install directory (default: ~/Applications/AmneziaRust)
 #   AMNEZIARS_SIGN_IDENTITY / AMNEZIARS_SIGN_ADHOC  forwarded to app/make-app.sh
+#
+# Release checklist: when cutting a release, update PINNED_COMMIT and
+# PINNED_ARCHIVE_SHA256 below (sha256 of
+# https://github.com/<repo>/archive/<commit>.tar.gz) in the same commit.
 #
 # The script never reads, prints, copies or stores .conf files or keys.
 # It never uses sudo itself; helper installation uses scripts/install-helper.sh
@@ -18,14 +27,18 @@
 set -euo pipefail
 
 REPO="${AMNEZIARS_REPO:-mikakostoev/amnezia-rs}"
-BRANCH="${AMNEZIARS_BRANCH:-main}"
+# H3 pin: exact commit + archive sha256. The default remote install
+# downloads this commit's archive and refuses it on checksum mismatch.
+PINNED_COMMIT="23b6d44a926c5200bd360c9c6d95bcd6e67098f2"
+PINNED_ARCHIVE_SHA256="afab439d8974d528e700ba7ad82a36e6fdf7881898e3054ae0920e21f1613346"
+REF="${AMNEZIARS_REF:-${AMNEZIARS_BRANCH:-$PINNED_COMMIT}}"
 INSTALL_DIR="${AMNEZIARS_INSTALL_DIR:-$HOME/Applications/AmneziaRust}"
 DO_HELPER=1
 DO_OPEN=1
 UNINSTALL=0
 
 usage() {
-    cat <<'EOF'
+    cat <<EOF
 Usage: install.sh [options]
 
 Options:
@@ -35,8 +48,8 @@ Options:
   --uninstall      Stop/remove the helper and remove the install directory
   -h, --help       Show this help
 
-One-command install:
-  curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/main/scripts/install.sh | bash
+One-command install (pinned commit):
+  curl -fsSL https://raw.githubusercontent.com/${REPO}/${PINNED_COMMIT}/scripts/install.sh | bash
 EOF
 }
 
@@ -111,6 +124,7 @@ fi
 
 command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v tar >/dev/null 2>&1 || die "tar is required"
+command -v shasum >/dev/null 2>&1 || die "shasum is required"
 
 export PATH="$HOME/.cargo/bin:$PATH"
 if ! command -v cargo >/dev/null 2>&1; then
@@ -144,9 +158,26 @@ if [ -n "$LOCAL_ROOT" ]; then
     echo "== Source: local checkout $LOCAL_ROOT =="
     SRC="$LOCAL_ROOT"
 else
-    echo "== Downloading $REPO ($BRANCH) =="
-    URL="${AMNEZIARS_ARCHIVE_URL:-https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz}"
+    echo "== Downloading $REPO ($REF) =="
+    URL="${AMNEZIARS_ARCHIVE_URL:-https://github.com/${REPO}/archive/${REF}.tar.gz}"
     curl -fsSL "$URL" -o "$STAGE/repo.tar.gz" || die "download failed: $URL"
+    # H3: verify the archive before extracting or building anything.
+    EXPECTED_SHA256="${AMNEZIARS_ARCHIVE_SHA256:-}"
+    if [ -z "$EXPECTED_SHA256" ] && [ -z "${AMNEZIARS_ARCHIVE_URL:-}" ] && [ "$REF" = "$PINNED_COMMIT" ]; then
+        EXPECTED_SHA256="$PINNED_ARCHIVE_SHA256"
+    fi
+    if [ -n "$EXPECTED_SHA256" ]; then
+        ACTUAL_SHA256="$(shasum -a 256 "$STAGE/repo.tar.gz")"
+        ACTUAL_SHA256="${ACTUAL_SHA256%% *}"
+        if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            die "archive sha256 mismatch: expected $EXPECTED_SHA256, got $ACTUAL_SHA256 - refusing to install"
+        fi
+        echo "Archive sha256 verified: $ACTUAL_SHA256"
+    elif [ "${AMNEZIARS_ALLOW_UNPINNED:-0}" = "1" ]; then
+        echo "WARNING: installing UNVERIFIED archive (AMNEZIARS_ALLOW_UNPINNED=1): $URL" >&2
+    else
+        die "refusing unverified download: set AMNEZIARS_ARCHIVE_SHA256=<sha256 of $URL> or use the default pinned ref"
+    fi
     mkdir -p "$STAGE/extract"
     tar -xzf "$STAGE/repo.tar.gz" -C "$STAGE/extract"
     SRC="$(find "$STAGE/extract" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
@@ -205,7 +236,7 @@ echo "  2. Import .conf... and choose your Amnezia Premium configuration."
 echo "  3. Press Connect."
 echo
 echo "Uninstall:"
-echo "  curl -fsSL https://raw.githubusercontent.com/${REPO}/${BRANCH}/scripts/install.sh | bash -s -- --uninstall"
+echo "  curl -fsSL https://raw.githubusercontent.com/${REPO}/${PINNED_COMMIT}/scripts/install.sh | bash -s -- --uninstall"
 
 if [ "$DO_OPEN" -eq 1 ] && [ -d "$INSTALL_DIR/AmneziaRust.app" ]; then
     open "$INSTALL_DIR/AmneziaRust.app" || true

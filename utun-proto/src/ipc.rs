@@ -29,6 +29,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// Maximum accepted IPC line size (4 MiB).
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -40,8 +41,11 @@ pub const MAX_CONFIG_BYTES_DECODED: usize = MAX_CONFIG_BYTES;
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub op: String,
+    /// Base64-encoded `.conf` (secret). Wrapped in `Zeroizing` so every
+    /// copy is wiped on drop — including serde temporaries on parse-error
+    /// paths — and `Debug` never prints the payload.
     #[serde(default)]
-    pub config_b64: Option<String>,
+    pub config_b64: Option<Zeroizing<String>>,
     /// Optional replacement for `peers[0].allowed_ips`, each entry a CIDR.
     /// `None` keeps the config's `AllowedIPs`; `Some([])` is rejected.
     #[serde(default)]
@@ -65,23 +69,25 @@ impl Request {
 /// Decode base64 config payload with a hard decoded-size limit.
 pub fn decode_config_b64(b64: &str) -> Result<Vec<u8>, String> {
     // Cheap pre-check to reject absurd inputs before allocating.
-    let max_encoded = ((MAX_CONFIG_BYTES + 2) / 3) * 4;
+    let max_encoded = MAX_CONFIG_BYTES.div_ceil(3) * 4;
     if b64.len() > max_encoded + 4 {
-        return Err(format!(
-            "config exceeds {} byte limit",
-            MAX_CONFIG_BYTES
-        ));
+        return Err(format!("config exceeds {} byte limit", MAX_CONFIG_BYTES));
     }
     let decoded = STANDARD
         .decode(b64.as_bytes())
         .map_err(|_| "invalid base64 config".to_string())?;
     if decoded.len() > MAX_CONFIG_BYTES {
-        return Err(format!(
-            "config exceeds {} byte limit",
-            MAX_CONFIG_BYTES
-        ));
+        return Err(format!("config exceeds {} byte limit", MAX_CONFIG_BYTES));
     }
     Ok(decoded)
+}
+
+/// Decode base64 config into a zeroizing buffer (H2): the decoded bytes
+/// are wiped on drop unless ownership is explicitly taken out with
+/// `std::mem::take` on the dereferenced `Vec<u8>` (then the caller wipes
+/// any error copy itself, as the helper does for invalid UTF-8).
+pub fn decode_config_b64_secret(b64: &str) -> Result<Zeroizing<Vec<u8>>, String> {
+    decode_config_b64(b64).map(Zeroizing::new)
 }
 
 pub fn read_line_limited<R: BufRead>(reader: &mut R, max: usize) -> io::Result<Option<Vec<u8>>> {

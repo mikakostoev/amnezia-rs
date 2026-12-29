@@ -6,7 +6,8 @@
 //! helper-side request fields.
 
 use serde_json::{json, Value};
-use std::io::{BufRead, Read, Write};
+use std::cell::RefCell;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -32,6 +33,16 @@ pub struct HelperStatus {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub handshake_age_s: i64,
+    /// H11 baseline counters from the helper (0 when absent/older helper).
+    /// Carried for diagnostics/future UI; not yet rendered.
+    #[allow(dead_code)]
+    pub rx_dropped: u64,
+    #[allow(dead_code)]
+    pub eagain_retries: u64,
+    #[allow(dead_code)]
+    pub connect_ms: u64,
+    #[allow(dead_code)]
+    pub route_exec_ms: u64,
 }
 
 impl HelperStatus {
@@ -41,6 +52,10 @@ impl HelperStatus {
             rx_bytes: 0,
             tx_bytes: 0,
             handshake_age_s: -1,
+            rx_dropped: 0,
+            eagain_retries: 0,
+            connect_ms: 0,
+            route_exec_ms: 0,
         }
     }
 }
@@ -64,72 +79,105 @@ pub fn request_slow(req: &Value) -> Result<Value, HelperError> {
     request_with_timeout(req, SLOW_IO_TIMEOUT)
 }
 
-fn request_with_timeout(req: &Value, timeout: Duration) -> Result<Value, HelperError> {
-    let mut stream = UnixStream::connect(Path::new(SOCKET_PATH)).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
-            HelperError::Unavailable
-        }
-        _ => HelperError::Other(sanitize_text(&format!("Helper IPC error: {e}"))),
-    })?;
+struct PersistentConn {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+}
 
-    stream
+// One persistent connection per thread (H5). The helper's per-connection
+// handler loop answers sequential requests, so the status poller reuses
+// its connection instead of reconnecting every poll. Per-thread (not a
+// shared mutex) so a slow connect on a worker thread can never block a
+// disconnect/status from another thread (H6). Any IO error drops the
+// connection and the request retries once on a fresh one; helper-level
+// `ok:false` answers are returned as-is without reconnecting.
+thread_local! {
+    static CONN: RefCell<Option<PersistentConn>> = const { RefCell::new(None) };
+}
+
+enum ExchangeError {
+    Io(std::io::Error),
+    Helper(HelperError),
+}
+
+fn exchange(
+    conn: &mut PersistentConn,
+    req: &Value,
+    timeout: Duration,
+) -> Result<Value, ExchangeError> {
+    conn.stream
         .set_read_timeout(Some(timeout))
-        .map_err(|e| HelperError::Other(sanitize_text(&format!("Helper IPC error: {e}"))))?;
-    stream
+        .map_err(ExchangeError::Io)?;
+    conn.stream
         .set_write_timeout(Some(timeout))
-        .map_err(|e| HelperError::Other(sanitize_text(&format!("Helper IPC error: {e}"))))?;
+        .map_err(ExchangeError::Io)?;
 
-    let mut line = serde_json::to_vec(req)
-        .map_err(|e| HelperError::Other(sanitize_text(&format!("Helper IPC encode: {e}"))))?;
+    // H2: the serialized line can contain the base64 config (secret).
+    // Wipe it on every exit path once it exists.
+    let mut line = serde_json::to_vec(req).map_err(|e| {
+        ExchangeError::Helper(HelperError::Other(sanitize_text(&format!(
+            "Helper IPC encode: {e}"
+        ))))
+    })?;
     if line.len() > MAX_LINE_BYTES {
-        return Err(HelperError::Other(
+        utun_proto::wipe_bytes(&mut line);
+        return Err(ExchangeError::Helper(HelperError::Other(
             "Helper IPC request is too large".to_string(),
-        ));
+        )));
     }
     line.push(b'\n');
-    stream
+    let write_result = conn
+        .stream
         .write_all(&line)
-        .and_then(|_| stream.flush())
-        .map_err(|e| HelperError::Other(sanitize_text(&format!("Helper IPC error: {e}"))))?;
+        .and_then(|_| conn.stream.flush());
+    utun_proto::wipe_bytes(&mut line);
+    write_result.map_err(ExchangeError::Io)?;
 
-    let mut reader = std::io::BufReader::new(
-        stream
-            .try_clone()
-            .map_err(|e| HelperError::Other(sanitize_text(&format!("Helper IPC error: {e}"))))?,
-    );
     let mut response = Vec::new();
-    let read = reader
+    let read = conn
+        .reader
         .by_ref()
         .take(MAX_LINE_BYTES as u64 + 1)
         .read_until(b'\n', &mut response);
     match read {
         Ok(0) => {
-            return Err(HelperError::Other(
-                "Helper closed the connection without a response".to_string(),
-            ));
+            return Err(ExchangeError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "helper closed the connection without a response",
+            )));
         }
         Ok(_) => {}
         Err(e) => {
-            return Err(HelperError::Other(sanitize_text(&format!(
-                "Helper IPC error: {e}"
-            ))));
+            utun_proto::wipe_bytes(&mut response);
+            return Err(ExchangeError::Io(e));
         }
     }
     if response.len() > MAX_LINE_BYTES {
-        return Err(HelperError::Other(
+        utun_proto::wipe_bytes(&mut response);
+        return Err(ExchangeError::Helper(HelperError::Other(
             "Helper IPC response is too large".to_string(),
-        ));
+        )));
     }
     while matches!(response.last(), Some(b'\n' | b'\r')) {
         response.pop();
     }
     if response.is_empty() {
-        return Err(HelperError::Other(
+        utun_proto::wipe_bytes(&mut response);
+        return Err(ExchangeError::Helper(HelperError::Other(
             "Helper returned an empty response".to_string(),
-        ));
+        )));
     }
-    let value: Value = serde_json::from_slice(&response)
-        .map_err(|_| HelperError::Other("Helper returned invalid JSON".to_string()))?;
+    let value: Value = match serde_json::from_slice(&response) {
+        Ok(v) => v,
+        Err(_) => {
+            utun_proto::wipe_bytes(&mut response);
+            return Err(ExchangeError::Helper(HelperError::Other(
+                "Helper returned invalid JSON".to_string(),
+            )));
+        }
+    };
+    // H2: response buffer wiped after parsing (it may echo helper errors).
+    utun_proto::wipe_bytes(&mut response);
 
     if value.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(value)
@@ -139,8 +187,53 @@ fn request_with_timeout(req: &Value, timeout: Duration) -> Result<Value, HelperE
             .and_then(Value::as_str)
             .map(sanitize_text)
             .unwrap_or_else(|| "helper error".to_string());
-        Err(HelperError::Other(msg))
+        if msg == "request line rejected" {
+            // Stale connection (helper-side idle read timeout closed it):
+            // treat as IO failure so the caller reconnects and retries.
+            return Err(ExchangeError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "helper closed the idle connection",
+            )));
+        }
+        Err(ExchangeError::Helper(HelperError::Other(msg)))
     }
+}
+
+fn request_with_timeout(req: &Value, timeout: Duration) -> Result<Value, HelperError> {
+    let mut last_io: Option<io::Error> = None;
+    for _attempt in 0..2 {
+        let result = CONN.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                match UnixStream::connect(Path::new(SOCKET_PATH)) {
+                    Ok(stream) => match stream.try_clone() {
+                        Ok(clone) => {
+                            *slot = Some(PersistentConn {
+                                stream,
+                                reader: BufReader::new(clone),
+                            });
+                        }
+                        Err(e) => return Err(ExchangeError::Io(e)),
+                    },
+                    Err(e) => return Err(ExchangeError::Io(e)),
+                }
+            }
+            exchange(slot.as_mut().expect("conn just opened"), req, timeout)
+        });
+        match result {
+            Ok(value) => return Ok(value),
+            Err(ExchangeError::Helper(h)) => return Err(h),
+            Err(ExchangeError::Io(e)) => {
+                CONN.with(|slot| *slot.borrow_mut() = None);
+                last_io = Some(e);
+            }
+        }
+    }
+    let e = last_io.expect("two attempts made");
+    Err(match e.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => HelperError::Unavailable,
+        _ => HelperError::Other(sanitize_text(&format!("Helper IPC error: {e}"))),
+    })
 }
 
 pub fn ping() -> Result<(), HelperError> {
@@ -155,18 +248,22 @@ pub fn status() -> Result<HelperStatus, HelperError> {
             .and_then(Value::as_str)
             .unwrap_or("disconnected")
             .to_string(),
-        rx_bytes: value
-            .get("rx_bytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        tx_bytes: value
-            .get("tx_bytes")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        rx_bytes: value.get("rx_bytes").and_then(Value::as_u64).unwrap_or(0),
+        tx_bytes: value.get("tx_bytes").and_then(Value::as_u64).unwrap_or(0),
         handshake_age_s: value
             .get("handshake_age_s")
             .and_then(Value::as_i64)
             .unwrap_or(-1),
+        rx_dropped: value.get("rx_dropped").and_then(Value::as_u64).unwrap_or(0),
+        eagain_retries: value
+            .get("eagain_retries")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        connect_ms: value.get("connect_ms").and_then(Value::as_u64).unwrap_or(0),
+        route_exec_ms: value
+            .get("route_exec_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     })
 }
 

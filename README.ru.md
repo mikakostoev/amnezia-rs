@@ -49,7 +49,7 @@
 Открой Terminal и выполни:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/23b6d44a926c5200bd360c9c6d95bcd6e67098f2/scripts/install.sh | bash
 ```
 
 Скрипт:
@@ -70,7 +70,7 @@ Keychain после обновления (см. [docs/KEYCHAIN.md](docs/KEYCHAIN
 ### Удаление одной командой
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/main/scripts/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/23b6d44a926c5200bd360c9c6d95bcd6e67098f2/scripts/install.sh | bash -s -- --uninstall
 ```
 
 Команда останавливает и удаляет helper LaunchDaemon и его фиксированные файлы,

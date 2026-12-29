@@ -15,15 +15,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase")]
+#[derive(Default)]
 pub enum SplitPrefs {
+    #[default]
     Full,
-    Custom { cidrs: Vec<String> },
-}
-
-impl Default for SplitPrefs {
-    fn default() -> Self {
-        SplitPrefs::Full
-    }
+    Custom {
+        cidrs: Vec<String>,
+    },
 }
 
 /// Bump together with the Keychain service version in `keychain.rs`.
@@ -75,7 +73,9 @@ pub fn normalize_cidr(input: &str) -> Result<String, String> {
         }
         Ok(format!("{ip}/{prefix}"))
     } else {
-        let ip: IpAddr = input.parse().map_err(|_| "invalid IP address".to_string())?;
+        let ip: IpAddr = input
+            .parse()
+            .map_err(|_| "invalid IP address".to_string())?;
         let prefix = if ip.is_ipv4() { 32 } else { 128 };
         Ok(format!("{ip}/{prefix}"))
     }
@@ -166,17 +166,12 @@ pub fn save_prefs(prefs: &Prefs) -> Result<(), String> {
         .ok_or_else(|| "invalid preferences path".to_string())?;
     fs::create_dir_all(dir).map_err(|e| format!("create preferences directory: {e}"))?;
 
-    let data = serde_json::to_vec_pretty(prefs)
-        .map_err(|e| format!("encode preferences: {e}"))?;
+    let data = serde_json::to_vec_pretty(prefs).map_err(|e| format!("encode preferences: {e}"))?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = dir.join(format!(
-        ".prefs.json.tmp.{}.{}",
-        std::process::id(),
-        nanos
-    ));
+    let tmp = dir.join(format!(".prefs.json.tmp.{}.{}", std::process::id(), nanos));
 
     let write_result = (|| -> Result<(), String> {
         let mut file = OpenOptions::new()

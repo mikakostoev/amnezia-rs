@@ -9,12 +9,15 @@
 //! in-memory secret config wrapper used by the helper while a tunnel is active.
 
 use std::fmt;
-use std::io;
+use std::io::{self, Write as _};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 // IOKit message constants from <IOKit/IOMessage.h> (verified numeric values).
 pub const K_IOMESSAGE_CAN_SYSTEM_SLEEP: u32 = 0xe000_0270;
@@ -100,6 +103,9 @@ mod ffi {
 struct PowerContext {
     root_port: AtomicU32,
     events: Sender<PowerEvent>,
+    // Wake byte per event so serve-mode poll() can block on the power
+    // channel together with the listener and signal pipe (H5).
+    wake_writer: Option<UnixStream>,
 }
 
 #[cfg(target_os = "macos")]
@@ -134,9 +140,15 @@ extern "C" fn power_callback(
                 }
             }
             let _ = ctx.events.send(PowerEvent::Sleep);
+            if let Some(w) = &ctx.wake_writer {
+                let _ = (&*w).write_all(&[1]);
+            }
         }
         K_IOMESSAGE_SYSTEM_HAS_POWERED_ON => {
             let _ = ctx.events.send(PowerEvent::Wake);
+            if let Some(w) = &ctx.wake_writer {
+                let _ = (&*w).write_all(&[1]);
+            }
         }
         K_IOMESSAGE_SYSTEM_WILL_POWER_ON | K_IOMESSAGE_SYSTEM_WILL_NOT_SLEEP => {
             // Header: do not acknowledge these; no action needed.
@@ -151,6 +163,7 @@ pub struct PowerMonitor {
     stop: Arc<AtomicBool>,
     run_loop: Arc<AtomicPtr<std::ffi::c_void>>,
     join: Option<JoinHandle<()>>,
+    wake_reader: Option<UnixStream>,
 }
 
 /// Spawn the IOKit system power observer thread.
@@ -164,12 +177,20 @@ pub fn spawn_power_monitor() -> io::Result<PowerMonitor> {
     let stop = Arc::new(AtomicBool::new(false));
     let run_loop = Arc::new(AtomicPtr::new(std::ptr::null_mut()));
 
+    let (wake_reader, wake_writer) = UnixStream::pair()?;
+    wake_reader.set_nonblocking(true)?;
     let thread_stop = Arc::clone(&stop);
     let thread_run_loop = Arc::clone(&run_loop);
     let join = thread::Builder::new()
         .name("power-monitor".to_string())
         .spawn(move || {
-            power_thread_main(events_tx, thread_stop, thread_run_loop, ready_tx);
+            power_thread_main(
+                events_tx,
+                thread_stop,
+                thread_run_loop,
+                ready_tx,
+                Some(wake_writer),
+            );
         })?;
 
     match ready_rx.recv() {
@@ -178,15 +199,15 @@ pub fn spawn_power_monitor() -> io::Result<PowerMonitor> {
             stop,
             run_loop,
             join: Some(join),
+            wake_reader: Some(wake_reader),
         }),
         Ok(Err(msg)) => {
             let _ = join.join();
-            Err(io::Error::new(io::ErrorKind::Other, msg))
+            Err(io::Error::other(msg))
         }
         Err(_) => {
             let _ = join.join();
-            Err(io::Error::new(
-                io::ErrorKind::Other,
+            Err(io::Error::other(
                 "power monitor thread exited before registration",
             ))
         }
@@ -199,18 +220,19 @@ fn power_thread_main(
     stop: Arc<AtomicBool>,
     run_loop_slot: Arc<AtomicPtr<std::ffi::c_void>>,
     ready: Sender<Result<(), String>>,
+    wake_writer: Option<UnixStream>,
 ) {
     let ctx = Arc::new(PowerContext {
         root_port: AtomicU32::new(0),
         events,
+        wake_writer,
     });
     let refcon = Arc::as_ptr(&ctx) as *mut std::ffi::c_void;
     let mut port: ffi::IonotificationPortRef = std::ptr::null_mut();
     let mut notifier: ffi::IoObject = 0;
 
-    let root = unsafe {
-        ffi::IORegisterForSystemPower(refcon, &mut port, power_callback, &mut notifier)
-    };
+    let root =
+        unsafe { ffi::IORegisterForSystemPower(refcon, &mut port, power_callback, &mut notifier) };
     if root == 0 || port.is_null() {
         if !port.is_null() {
             unsafe {
@@ -243,10 +265,12 @@ fn power_thread_main(
         stop.store(true, Ordering::SeqCst);
     }
 
-    // Equivalent to CFRunLoopRun() with a bounded timeout so shutdown is
-    // observable even if a wake/stop call races with loop entry.
+    // Effectively CFRunLoopRun() (H5: no 2 Hz timer). The 30 s bound
+    // only covers a stop racing loop entry before CFRunLoopStop can
+    // take effect; the normal stop path interrupts immediately via
+    // CFRunLoopStop + CFRunLoopWakeUp in stop_and_join.
     while !stop.load(Ordering::SeqCst) {
-        let rc = unsafe { ffi::CFRunLoopRunInMode(ffi::kCFRunLoopDefaultMode, 0.5, 0) };
+        let rc = unsafe { ffi::CFRunLoopRunInMode(ffi::kCFRunLoopDefaultMode, 30.0, 0) };
         if rc == KCFRUNLOOP_RUN_STOPPED || rc == KCFRUNLOOP_RUN_FINISHED {
             break;
         }
@@ -270,6 +294,7 @@ fn power_thread_main(
     _stop: Arc<AtomicBool>,
     _run_loop_slot: Arc<AtomicPtr<std::ffi::c_void>>,
     ready: Sender<Result<(), String>>,
+    _wake_writer: Option<UnixStream>,
 ) {
     let _ = ready.send(Err(
         "system power notifications are only implemented on macOS".to_string(),
@@ -277,6 +302,12 @@ fn power_thread_main(
 }
 
 impl PowerMonitor {
+    /// Readable fd signalled (one byte) on every power event, for
+    /// poll()-based waits alongside other fds (H5). Non-blocking.
+    pub fn wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        self.wake_reader.as_ref().map(|s| s.as_raw_fd())
+    }
+
     pub fn try_recv(&self) -> Result<PowerEvent, TryRecvError> {
         self.events.try_recv()
     }
@@ -317,16 +348,21 @@ impl Drop for PowerMonitor {
 /// Intentionally not `Clone`/`Serialize`, `Debug` is redacted, and `Drop`
 /// wipes the bytes best-effort with [`crate::wipe_string`].
 pub struct SecretConfig {
-    text: String,
+    // Zeroizing<String>: wiped on drop even if an explicit wipe is missed
+    // on some error path (H2). The manual `Drop` below additionally clears
+    // the String so `wipe()` semantics stay observable in tests.
+    text: Zeroizing<String>,
 }
 
 impl SecretConfig {
     pub fn new(text: String) -> Self {
-        Self { text }
+        Self {
+            text: Zeroizing::new(text),
+        }
     }
 
     pub fn expose(&self) -> &str {
-        &self.text
+        self.text.as_str()
     }
 
     /// Best-effort volatile zero of the live bytes (preserves length for

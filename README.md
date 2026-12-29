@@ -46,7 +46,7 @@ and no notarization are required.
 Open Terminal and run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/23b6d44a926c5200bd360c9c6d95bcd6e67098f2/scripts/install.sh | bash
 ```
 
 The script:
@@ -67,7 +67,7 @@ after an update in that case (see [docs/KEYCHAIN.md](docs/KEYCHAIN.md)).
 ### Uninstall with one command
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/main/scripts/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/23b6d44a926c5200bd360c9c6d95bcd6e67098f2/scripts/install.sh | bash -s -- --uninstall
 ```
 
 This stops and removes the helper LaunchDaemon and fixed helper files, and

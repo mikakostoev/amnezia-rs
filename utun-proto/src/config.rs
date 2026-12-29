@@ -20,11 +20,19 @@
 
 use nblib_awg::core::config::{parse_text, InterfaceConfig, PeerConfig};
 use nblib_awg::core::routing::Cidr;
-use std::collections::HashSet;
+use std::borrow::Cow;
 use std::fmt;
+use std::net::{Ipv4Addr, ToSocketAddrs};
+use std::time::Duration;
+use zeroize::Zeroize;
 
 /// Maximum accepted `.conf` size (bytes), matching the audit's 64 KiB limit.
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
+
+/// Bound for hostname-endpoint resolution during validation (H9). The
+/// vendor parser resolves eagerly with no timeout; our pre-resolution
+/// replaces that with a capped lookup on a helper thread.
+pub const ENDPOINT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Allowed keys in `[Interface]` (case-insensitive), AWG 3.1 set.
 const INTERFACE_KEYS: &[&str] = &[
@@ -279,6 +287,16 @@ impl ValidatedConfig {
     pub fn into_parts(self) -> (InterfaceConfig, Vec<PeerConfig>) {
         (self.interface, self.peers)
     }
+
+    /// Zeroize all key material held in the wrapped vendor configs (H2).
+    /// Call before dropping a `ValidatedConfig` on any path that does not
+    /// hand the parts to the engine. (Once `into_parts` moves the configs
+    /// into the vendor engine, the engine owns its copies for the tunnel
+    /// lifetime; those are wiped by our boundary wipes on every later
+    /// drop we control.)
+    pub fn zeroize_keys(&mut self) {
+        wipe_config_secrets(&mut self.interface, &mut self.peers);
+    }
 }
 
 fn parse_u32_val(s: &str) -> Option<u32> {
@@ -394,10 +412,10 @@ fn valid_cps(s: &str) -> bool {
             return false;
         }
         let tag = tag.trim();
-        if tag.starts_with('b') {
-            let hex = tag[1..].trim().trim_start_matches("0x");
+        if let Some(hex) = tag.strip_prefix('b') {
+            let hex = hex.trim().trim_start_matches("0x");
             if hex.is_empty()
-                || hex.len() % 2 != 0
+                || !hex.len().is_multiple_of(2)
                 || !hex.chars().all(|c| c.is_ascii_hexdigit())
             {
                 return false;
@@ -494,10 +512,13 @@ fn validate_value(key_lower: &str, value: &str) -> bool {
         "randomtrailers" | "disablecookies" | "infinitehandshakes" => {
             v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("off")
         }
-        "contentpaddingaddition" | "rekeyaftertime" | "rekeytimeout" | "rejectaftertime"
-        | "keepalivetimeout" | "maxhandshakeattempts" | "persistentkeepalive" => {
-            parse_u32_range(v).is_some()
-        }
+        "contentpaddingaddition"
+        | "rekeyaftertime"
+        | "rekeytimeout"
+        | "rejectaftertime"
+        | "keepalivetimeout"
+        | "maxhandshakeattempts"
+        | "persistentkeepalive" => parse_u32_range(v).is_some(),
         "address" => valid_ip_or_cidr_list(v),
         "dns" => valid_ip_list(v),
         "allowedips" => valid_cidr_list(v),
@@ -509,11 +530,7 @@ fn validate_value(key_lower: &str, value: &str) -> bool {
 fn truncate_key(key: &str) -> String {
     // Key names are not secret; still bound the error length and strip
     // control characters so a hostile config cannot inject terminal escapes.
-    let mut out: String = key
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(128)
-        .collect();
+    let mut out: String = key.chars().filter(|c| !c.is_control()).take(128).collect();
     if out.is_empty() {
         out.push_str("<empty>");
     }
@@ -524,6 +541,115 @@ fn truncate_key(key: &str) -> String {
 enum Section {
     Interface,
     Peer,
+}
+
+/// Zeroize every key held in vendor `InterfaceConfig`/`PeerConfig`
+/// strings (private key, header-protection key, ML-KEM keys, peer
+/// public/preshared keys). Lengths are cleared as well as bytes.
+pub fn wipe_config_secrets(iface: &mut InterfaceConfig, peers: &mut [PeerConfig]) {
+    iface.private_key.zeroize();
+    if let Some(k) = &mut iface.header_protection_key {
+        k.zeroize();
+    }
+    if let Some(k) = &mut iface.mlkem512_private_key {
+        k.zeroize();
+    }
+    if let Some(k) = &mut iface.mlkem768_private_key {
+        k.zeroize();
+    }
+    for peer in peers.iter_mut() {
+        peer.public_key.zeroize();
+        if let Some(k) = &mut peer.preshared_key {
+            k.zeroize();
+        }
+        if let Some(k) = &mut peer.mlkem512_public_key {
+            k.zeroize();
+        }
+        if let Some(k) = &mut peer.mlkem768_public_key {
+            k.zeroize();
+        }
+    }
+}
+
+/// Classify an already syntax-validated Endpoint value: returns
+/// `(host, port)` for hostname forms (needing resolution, H9), None
+/// for IP-literal forms (no DNS involved).
+fn hostname_endpoint(value: &str) -> Option<(String, u16)> {
+    if value.starts_with('[') {
+        return None;
+    }
+    let (host, port_text) = value.split_once(':')?;
+    if host.is_empty() || host.parse::<Ipv4Addr>().is_ok() {
+        return None;
+    }
+    let port: u16 = port_text.parse().ok()?;
+    Some((host.to_string(), port))
+}
+
+/// Replace the (single, scan-validated) Endpoint assignment value with a
+/// placeholder literal so the vendor parser never resolves DNS itself.
+fn replace_endpoint_with_placeholder(text: &str, port: u16) -> String {
+    let placeholder = format!("0.0.0.0:{port}");
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let is_endpoint = line
+            .trim()
+            .split_once('=')
+            .map(|(k, _)| k.trim().eq_ignore_ascii_case("endpoint"))
+            .unwrap_or(false);
+        if is_endpoint {
+            if let Some(eq) = line.find('=') {
+                out.push_str(&line[..=eq]);
+                out.push_str(&placeholder);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Resolve a hostname endpoint with a hard timeout (H9), returning all
+/// addresses' preferred choice: first IPv4 if any, otherwise first
+/// IPv6. Runs the blocking lookup on a detached thread so the caller's
+/// thread (helper IPC thread, outside the state lock) never parks
+/// unbounded; errors are sanitized (no hostname echoed).
+fn resolve_endpoint_hostname(host: &str, port: u16) -> Result<std::net::SocketAddr, ConfigError> {
+    let err = || {
+        ConfigError::new(
+            0,
+            Some("Endpoint".to_string()),
+            ConfigErrorKind::InvalidValue,
+        )
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let query = format!("{host}:{port}");
+    std::thread::spawn(move || {
+        let _ = tx.send(
+            query
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<std::net::SocketAddr>>()),
+        );
+    });
+    let addrs = rx
+        .recv_timeout(ENDPOINT_RESOLVE_TIMEOUT)
+        .map_err(|_| err())?
+        .map_err(|_| err())?;
+    let mut deduped: Vec<std::net::SocketAddr> = Vec::new();
+    for addr in addrs {
+        if !deduped.contains(&addr) {
+            deduped.push(addr);
+        }
+    }
+    deduped
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| deduped.first())
+        .cloned()
+        .ok_or_else(err)
 }
 
 /// Strictly validate `.conf` text with no profile name.
@@ -541,17 +667,20 @@ pub fn validate_conf_named(
         return Err(ConfigError::new(0, None, ConfigErrorKind::TooLarge));
     }
 
-    let interface_allowed: HashSet<&'static str> = INTERFACE_KEYS.iter().copied().collect();
-    let peer_allowed: HashSet<&'static str> = PEER_KEYS.iter().copied().collect();
-
     let mut section: Option<Section> = None;
     let mut interface_seen = false;
     let mut peer_count = 0u32;
-    let mut seen_keys: HashSet<(u32, String)> = HashSet::new();
+    // Duplicate tracking by bitmask over the static key tables (H8):
+    // one mask for [Interface], one mask per [Peer] section. Key indexes
+    // come from INTERFACE_KEYS/PEER_KEYS positions (31 + 5 entries),
+    // so no per-call HashSet or key-string clones are needed.
+    let mut interface_seen_mask: u32 = 0;
+    let mut peer_seen_masks: Vec<u32> = Vec::new();
     let mut h_intervals: Vec<(u32, u32)> = Vec::new();
     let mut has_address = false;
     let mut has_allowed_ips = false;
     let mut keepalive_timeout_seen = false;
+    let mut endpoint_raw: Option<String> = None;
 
     for (idx, raw_line) in text.split('\n').enumerate() {
         let line_no = idx + 1;
@@ -583,6 +712,7 @@ pub fn validate_conf_named(
                 }
                 Some(name) if name.eq_ignore_ascii_case("peer") => {
                     peer_count = peer_count.saturating_add(1);
+                    peer_seen_masks.push(0);
                     section = Some(Section::Peer);
                 }
                 Some(name) => {
@@ -593,14 +723,22 @@ pub fn validate_conf_named(
                     ));
                 }
                 None => {
-                    return Err(ConfigError::new(line_no, None, ConfigErrorKind::InvalidLine));
+                    return Err(ConfigError::new(
+                        line_no,
+                        None,
+                        ConfigErrorKind::InvalidLine,
+                    ));
                 }
             }
             continue;
         }
 
         let Some((raw_key, raw_value)) = trimmed.split_once('=') else {
-            return Err(ConfigError::new(line_no, None, ConfigErrorKind::InvalidLine));
+            return Err(ConfigError::new(
+                line_no,
+                None,
+                ConfigErrorKind::InvalidLine,
+            ));
         };
         let key_original = raw_key.trim();
         if key_original.is_empty() || raw_value.trim().is_empty() {
@@ -609,11 +747,7 @@ pub fn validate_conf_named(
             } else {
                 Some(truncate_key(key_original))
             };
-            return Err(ConfigError::new(
-                line_no,
-                key,
-                ConfigErrorKind::InvalidLine,
-            ));
+            return Err(ConfigError::new(line_no, key, ConfigErrorKind::InvalidLine));
         }
         let key_lower = key_original.to_ascii_lowercase();
         let key_display = truncate_key(key_original);
@@ -634,30 +768,34 @@ pub fn validate_conf_named(
             ));
         }
 
-        let allowed = match sec {
-            Section::Interface => interface_allowed.contains(key_lower.as_str()),
-            Section::Peer => peer_allowed.contains(key_lower.as_str()),
+        let key_index = match sec {
+            Section::Interface => INTERFACE_KEYS.iter().position(|k| *k == key_lower.as_str()),
+            Section::Peer => PEER_KEYS.iter().position(|k| *k == key_lower.as_str()),
         };
-        if !allowed {
+        let Some(key_index) = key_index else {
             // Report the key name only, never the value.
             return Err(ConfigError::new(
                 line_no,
                 Some(key_display),
                 ConfigErrorKind::UnknownKey,
             ));
-        }
-
-        let scope = match sec {
-            Section::Interface => 0u32,
-            Section::Peer => peer_count.max(1),
         };
-        if !seen_keys.insert((scope, key_lower.clone())) {
+
+        let seen_mask = match sec {
+            Section::Interface => &mut interface_seen_mask,
+            Section::Peer => peer_seen_masks
+                .last_mut()
+                .expect("peer section implies a mask entry"),
+        };
+        let bit = 1u32 << key_index;
+        if *seen_mask & bit != 0 {
             return Err(ConfigError::new(
                 line_no,
                 Some(key_display),
                 ConfigErrorKind::DuplicateKey,
             ));
         }
+        *seen_mask |= bit;
 
         // Value-level validation (error names the key only, never the value).
         if !validate_value(&key_lower, raw_value) {
@@ -675,16 +813,25 @@ pub fn validate_conf_named(
             }
             "address" => has_address = true,
             "allowedips" => has_allowed_ips = true,
+            "endpoint" => endpoint_raw = Some(raw_value.trim().to_string()),
             "keepalivetimeout" => keepalive_timeout_seen = true,
             _ => {}
         }
     }
 
     if !has_address {
-        return Err(ConfigError::new(0, Some("Address".to_string()), ConfigErrorKind::MissingRequired));
+        return Err(ConfigError::new(
+            0,
+            Some("Address".to_string()),
+            ConfigErrorKind::MissingRequired,
+        ));
     }
     if !has_allowed_ips {
-        return Err(ConfigError::new(0, Some("AllowedIPs".to_string()), ConfigErrorKind::MissingRequired));
+        return Err(ConfigError::new(
+            0,
+            Some("AllowedIPs".to_string()),
+            ConfigErrorKind::MissingRequired,
+        ));
     }
     // H1..H4 must be pairwise disjoint ranges.
     for i in 0..h_intervals.len() {
@@ -692,14 +839,32 @@ pub fn validate_conf_named(
             let (a1, b1) = h_intervals[i];
             let (a2, b2) = h_intervals[j];
             if a1 <= b2 && a2 <= b1 {
-                return Err(ConfigError::new(0, Some("H1".to_string()), ConfigErrorKind::InvalidValue));
+                return Err(ConfigError::new(
+                    0,
+                    Some("H1".to_string()),
+                    ConfigErrorKind::InvalidValue,
+                ));
             }
         }
     }
 
+    // H9: hostname endpoints are resolved by us (bounded, multi-address)
+    // instead of the vendor parser's unbounded blocking lookup. Swap
+    // the hostname for a placeholder literal before the engine parse,
+    // then substitute the resolved address afterwards. Literal
+    // endpoints take the direct path unchanged (no DNS at all).
+    let mut resolve_target: Option<(String, u16)> = None;
+    let parse_input: Cow<'_, str> = match endpoint_raw.as_deref().and_then(hostname_endpoint) {
+        Some((host, port)) => {
+            resolve_target = Some((host, port));
+            Cow::Owned(replace_endpoint_with_placeholder(text, port))
+        }
+        None => Cow::Borrowed(text),
+    };
+
     // Engine parse (lax). Sanitize any error it produces: do not include the
     // engine message, because some of them embed raw values.
-    let (iface, peers) = match parse_text(text) {
+    let (mut iface, mut peers) = match parse_text(&parse_input) {
         Ok(parsed) => parsed,
         Err(e) => {
             let msg = e.to_string();
@@ -724,8 +889,11 @@ pub fn validate_conf_named(
         }
     };
 
-    // App-level gates.
+    // App-level gates. On every post-parse error path the vendor configs
+    // (which hold private/preshared keys as plain Strings) are wiped
+    // before dropping (H2).
     if !iface.post_up.is_empty() {
+        wipe_config_secrets(&mut iface, &mut peers);
         return Err(ConfigError::new(
             0,
             Some("PostUp".to_string()),
@@ -733,6 +901,7 @@ pub fn validate_conf_named(
         ));
     }
     if !iface.post_down.is_empty() {
+        wipe_config_secrets(&mut iface, &mut peers);
         return Err(ConfigError::new(
             0,
             Some("PostDown".to_string()),
@@ -740,17 +909,33 @@ pub fn validate_conf_named(
         ));
     }
     if peers.len() != 1 {
+        wipe_config_secrets(&mut iface, &mut peers);
         return Err(ConfigError::new(0, None, ConfigErrorKind::PeerCount));
     }
     let endpoint = match peers[0].endpoint {
         Some(ep) => ep,
         None => {
+            wipe_config_secrets(&mut iface, &mut peers);
             return Err(ConfigError::new(
                 0,
                 Some("Endpoint".to_string()),
                 ConfigErrorKind::MissingEndpoint,
             ));
         }
+    };
+    let endpoint = if let Some((host, port)) = &resolve_target {
+        match resolve_endpoint_hostname(host, *port) {
+            Ok(chosen) => {
+                peers[0].endpoint = Some(chosen);
+                chosen
+            }
+            Err(e) => {
+                wipe_config_secrets(&mut iface, &mut peers);
+                return Err(e);
+            }
+        }
+    } else {
+        endpoint
     };
 
     let mut warnings: Vec<&'static str> = Vec::new();

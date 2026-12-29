@@ -46,13 +46,38 @@ else
     fi
 fi
 
-cargo build --release --manifest-path app/Cargo.toml
-cargo build --release --manifest-path utun-proto/Cargo.toml
+# H3 trust chain: build the helper first, hash the exact install inputs,
+# and embed those sha256 values into the app binary at compile time
+# (AMNEZIARS_*_SHA256 env -> option_env! in app/src/main.rs). The app
+# refuses to run its installer when a bundled resource does not match,
+# and the root install script re-verifies as root. --locked keeps the
+# build on the committed Cargo.lock.
+cargo build --release --locked --manifest-path utun-proto/Cargo.toml
+
+sha256_of() {
+    shasum -a 256 "$1" | cut -d' ' -f1
+}
+INSTALL_SCRIPT_SHA256=$(sha256_of scripts/install-helper.sh)
+HELPER_BINARY_SHA256=$(sha256_of target/release/utun-helper)
+HELPER_PLIST_SHA256=$(sha256_of helper/launchd/dev.amneziars.helper.plist)
+echo "Install trust hashes: script=$INSTALL_SCRIPT_SHA256 helper=$HELPER_BINARY_SHA256 plist=$HELPER_PLIST_SHA256"
+
+export AMNEZIARS_INSTALL_SCRIPT_SHA256="$INSTALL_SCRIPT_SHA256"
+export AMNEZIARS_HELPER_BINARY_SHA256="$HELPER_BINARY_SHA256"
+export AMNEZIARS_HELPER_PLIST_SHA256="$HELPER_PLIST_SHA256"
+cargo build --release --locked --manifest-path app/Cargo.toml
 
 APP="AmneziaRust.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
-cp app/target/release/amnezia-menubar "$APP/Contents/MacOS/amnezia-menubar"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp target/release/amnezia-menubar "$APP/Contents/MacOS/amnezia-menubar"
+# H3: ship the installer inputs INSIDE the signed bundle instead of
+# running a script from the user-writable repo tree at ~/Applications.
+cp scripts/install-helper.sh "$APP/Contents/Resources/install-helper.sh"
+cp target/release/utun-helper "$APP/Contents/Resources/utun-helper"
+cp helper/launchd/dev.amneziars.helper.plist "$APP/Contents/Resources/dev.amneziars.helper.plist"
+chmod 0755 "$APP/Contents/Resources/install-helper.sh" "$APP/Contents/Resources/utun-helper"
+chmod 0644 "$APP/Contents/Resources/dev.amneziars.helper.plist"
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -97,6 +122,10 @@ if [ -n "$NESTED_CODE" ]; then
         [ -n "$nested" ] && sign_code "$nested"
     done
 fi
+
+# Sign the nested helper binary explicitly; the script/plist resources
+# are sealed by the app bundle signature below.
+sign_code "$APP/Contents/Resources/utun-helper"
 
 sign_code "$APP"
 codesign --verify --strict "$APP"

@@ -1,13 +1,18 @@
 //! Engine adapter: `UtunDevice` implements `nblib_awg::TunDevice` over a raw
 //! utun fd and `EngineHandle` starts/stops a `Node` and reports stats.
 //!
-//! Async I/O design (prototype): the utun fd is non-blocking. `read`/`write`
-//! perform a single non-blocking syscall per loop iteration and, on
-//! `EAGAIN`/`EWOULDBLOCK`, yield with `smol::Timer::after(5ms)` instead of
-//! blocking the smol executor thread with `std::thread::sleep` or a blocking
-//! `poll`. The fd is closed explicitly via an `AtomicBool` flag so shutdown
-//! removes the utun interface immediately even while detached engine tasks
-//! still hold an `Arc<Node<...>>`.
+//! Async I/O design (H4): the utun fd is non-blocking and registered with
+//! the smol reactor (`smol::Async`). `read`/`write` try one syscall first;
+//! only on `EAGAIN` do they park on fd readiness (readable/writable)
+//! instead of the old fixed 5 ms timer polling (~200 wakeups/s idle).
+//! Reads go straight into the caller's buffer (the 4-byte AF header is
+//! stripped with an in-place `copy_within`), and writes use `writev`
+//! (header iovec + payload iovec) with no allocation or copy. The fd is
+//! closed explicitly via an `AtomicBool` flag so shutdown removes the
+//! utun interface immediately even while detached engine tasks still
+//! hold an `Arc<Node<...>>`; every wait loop re-checks the flag, and
+//! closing the fd wakes parked readiness waits. If reactor registration
+//! fails, the previous 5 ms timer fallback is used.
 
 use crate::utun::{self, Utun};
 use nblib_awg::core::config::{InterfaceConfig, PeerConfig};
@@ -17,7 +22,7 @@ use std::future::Future;
 use std::io;
 use std::os::raw::{c_int, c_void};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +34,34 @@ pub struct EngineStats {
     pub tx_bytes: u64,
     /// Age in seconds of the last completed handshake, or -1 if none yet.
     pub handshake_age_s: i64,
+    /// H11 baseline counters (safe, secret-free): packets dropped by the
+    /// utun reader (short/corrupt/oversize frames).
+    pub rx_dropped: u64,
+    /// H11: EAGAIN/EWOULDBLOCK waits in utun read/write (polling load).
+    pub eagain_retries: u64,
+    /// H11: wall time of the last successful tunnel start, ms (0 if none).
+    pub connect_ms: u64,
+    /// H11: time spent in route exec calls during apply, ms (0 if none).
+    pub route_exec_ms: u64,
+}
+
+/// Borrowed raw fd for smol reactor registration. Does not own the fd:
+/// `UtunDevice` owns it and closes it via the `closed` flag protocol.
+#[derive(Debug)]
+struct BorrowedFd(c_int);
+
+impl std::os::unix::io::AsRawFd for BorrowedFd {
+    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.0
+    }
+}
+
+impl std::os::fd::AsFd for BorrowedFd {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        // SAFETY: the fd is owned and kept open by UtunDevice for at
+        // least the lifetime of this wrapper registration.
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.0) }
+    }
 }
 
 pub struct UtunDevice {
@@ -36,17 +69,24 @@ pub struct UtunDevice {
     mtu: u32,
     fd: c_int,
     closed: AtomicBool,
+    io: Option<smol::Async<BorrowedFd>>,
+    rx_dropped: AtomicU64,
+    eagain_retries: AtomicU64,
 }
 
 impl UtunDevice {
     fn new(utun: Utun, mtu: u32) -> Self {
         let name = utun.name().to_string();
         let fd = utun.into_raw_fd();
+        let io = smol::Async::new(BorrowedFd(fd)).ok();
         Self {
             name,
             mtu,
             fd,
             closed: AtomicBool::new(false),
+            io,
+            rx_dropped: AtomicU64::new(0),
+            eagain_retries: AtomicU64::new(0),
         }
     }
 
@@ -60,6 +100,41 @@ impl UtunDevice {
 
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn rx_dropped(&self) -> u64 {
+        self.rx_dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn eagain_retries(&self) -> u64 {
+        self.eagain_retries.load(Ordering::Relaxed)
+    }
+
+    /// Park until the fd is readable (H4). Uncapped on purpose: the
+    /// vendor tun_reader cancels this future on its own 250 ms timeout
+    /// and re-enters read(), which re-checks `closed`; fd close also
+    /// wakes readiness waiters. Falls back to the 5 ms timer when
+    /// reactor registration was unavailable.
+    async fn wait_readable(&self) {
+        if let Some(io) = &self.io {
+            let _ = io.readable().await;
+        } else {
+            smol::Timer::after(EAGAIN_RETRY).await;
+        }
+    }
+
+    async fn wait_writable(&self) {
+        if let Some(io) = &self.io {
+            // Capped: a blocked write is rare, and the cap guarantees
+            // prompt `closed` re-checks even if writable never fires.
+            let timeout = async {
+                smol::Timer::after(EAGAIN_RETRY).await;
+                Ok::<(), io::Error>(())
+            };
+            let _ = smol::future::or(io.writable(), timeout).await;
+        } else {
+            smol::Timer::after(EAGAIN_RETRY).await;
+        }
     }
 }
 
@@ -80,6 +155,32 @@ fn last_err_or_closed(dev: &UtunDevice, err: io::Error) -> io::Error {
 // NOTE: The trait in `nblib_awg` is declared with `#[async_trait]`. We spell
 // out the expanded method signatures here instead of adding an `async-trait`
 // dependency to this crate.
+
+/// Validate a freshly-read utun frame in `buf[..n]` and move the payload
+/// to the front of the buffer. Returns the payload length, or None for a
+/// malformed/oversize frame (short read, bad AF header, family mismatch).
+fn process_read_buffer(buf: &mut [u8], n: usize) -> Option<usize> {
+    let payload = utun::decode_packet(&buf[..n]).ok()?;
+    let payload_len = payload.len();
+    buf.copy_within(4..n, 0);
+    Some(payload_len)
+}
+
+/// 4-byte big-endian AF header for an outgoing IP packet payload.
+fn af_header_for_payload(buf: &[u8]) -> io::Result<[u8; 4]> {
+    let af = match buf[0] >> 4 {
+        4 => utun::AF_INET,
+        6 => utun::AF_INET6,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported IP version",
+            ));
+        }
+    };
+    Ok(af.to_be_bytes())
+}
+
 impl TunDevice for UtunDevice {
     fn name(&self) -> &str {
         &self.name
@@ -100,12 +201,14 @@ impl TunDevice for UtunDevice {
     {
         Box::pin(async move {
             if self.is_closed() {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "utun device closed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "utun device closed",
+                ));
             }
             if buf.is_empty() {
                 return Ok(0);
             }
-            let mut raw = vec![0u8; buf.len().saturating_add(4)];
             loop {
                 if self.is_closed() {
                     return Err(io::Error::new(
@@ -113,40 +216,33 @@ impl TunDevice for UtunDevice {
                         "utun device closed",
                     ));
                 }
-                let n = unsafe {
-                    libc::read(self.fd, raw.as_mut_ptr() as *mut c_void, raw.len())
-                };
+                // H4: read directly into the caller's buffer (the vendor
+                // tun_reader buffer is mtu+256, so a full utun packet
+                // including its 4-byte header always fits). No temporary
+                // allocation, no zero-fill, one in-place memmove below.
+                let n = unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
                 if n < 0 {
                     let err = io::Error::last_os_error();
                     let code = err.raw_os_error();
-                    if code == Some(libc::EAGAIN) || code == Some(libc::EWOULDBLOCK) {
-                        smol::Timer::after(EAGAIN_RETRY).await;
+                    if code == Some(libc::EINTR) {
                         continue;
                     }
-                    if code == Some(libc::EINTR) {
+                    if code == Some(libc::EAGAIN) || code == Some(libc::EWOULDBLOCK) {
+                        self.eagain_retries.fetch_add(1, Ordering::Relaxed);
+                        self.wait_readable().await;
                         continue;
                     }
                     return Err(last_err_or_closed(self, err));
                 }
-                let n = n as usize;
                 if n == 0 {
-                    smol::Timer::after(EAGAIN_RETRY).await;
+                    self.eagain_retries.fetch_add(1, Ordering::Relaxed);
+                    self.wait_readable().await;
                     continue;
                 }
-                if n < 4 {
-                    // Malformed short packet: drop and keep reading.
-                    return Ok(0);
-                }
-                match utun::decode_packet(&raw[..n]) {
-                    Ok(payload) => {
-                        if payload.len() > buf.len() {
-                            return Ok(0);
-                        }
-                        buf[..payload.len()].copy_from_slice(payload);
-                        return Ok(payload.len());
-                    }
-                    Err(_) => {
-                        // Corrupt frame: drop and let the engine loop continue.
+                match process_read_buffer(buf, n as usize) {
+                    Some(payload_len) => return Ok(payload_len),
+                    None => {
+                        self.rx_dropped.fetch_add(1, Ordering::Relaxed);
                         return Ok(0);
                     }
                 }
@@ -167,20 +263,8 @@ impl TunDevice for UtunDevice {
             if buf.is_empty() {
                 return Ok(());
             }
-            let nibble = buf[0] >> 4;
-            let af = match nibble {
-                4 => utun::AF_INET,
-                6 => utun::AF_INET6,
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "unsupported IP version",
-                    ));
-                }
-            };
-            let mut packet = Vec::with_capacity(buf.len() + 4);
-            packet.extend_from_slice(&af.to_be_bytes());
-            packet.extend_from_slice(buf);
+            let mut af = af_header_for_payload(buf)?;
+            let total = af.len() + buf.len();
             loop {
                 if self.is_closed() {
                     return Err(io::Error::new(
@@ -188,17 +272,32 @@ impl TunDevice for UtunDevice {
                         "utun device closed",
                     ));
                 }
-                let n = unsafe {
-                    libc::write(self.fd, packet.as_ptr() as *const c_void, packet.len())
+                // H4: writev with header + payload iovecs: no allocation,
+                // no copy of the packet into a fresh Vec. Iovecs are built
+                // per attempt inside this scope (libc::iovec is not Send
+                // and must not live across an await point).
+                let n = {
+                    let mut iovecs = [
+                        libc::iovec {
+                            iov_base: af.as_mut_ptr() as *mut c_void,
+                            iov_len: af.len(),
+                        },
+                        libc::iovec {
+                            iov_base: buf.as_ptr() as *mut c_void,
+                            iov_len: buf.len(),
+                        },
+                    ];
+                    unsafe { libc::writev(self.fd, iovecs.as_mut_ptr(), iovecs.len() as c_int) }
                 };
                 if n < 0 {
                     let err = io::Error::last_os_error();
                     let code = err.raw_os_error();
-                    if code == Some(libc::EAGAIN) || code == Some(libc::EWOULDBLOCK) {
-                        smol::Timer::after(EAGAIN_RETRY).await;
+                    if code == Some(libc::EINTR) {
                         continue;
                     }
-                    if code == Some(libc::EINTR) {
+                    if code == Some(libc::EAGAIN) || code == Some(libc::EWOULDBLOCK) {
+                        self.eagain_retries.fetch_add(1, Ordering::Relaxed);
+                        self.wait_writable().await;
                         continue;
                     }
                     if code == Some(libc::ENOBUFS) || code == Some(libc::EMSGSIZE) {
@@ -207,11 +306,8 @@ impl TunDevice for UtunDevice {
                     }
                     return Err(last_err_or_closed(self, err));
                 }
-                if n as usize != packet.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "short utun write",
-                    ));
+                if n as usize != total {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "short utun write"));
                 }
                 return Ok(());
             }
@@ -275,6 +371,10 @@ impl EngineHandle {
             rx_bytes: 0,
             tx_bytes: 0,
             handshake_age_s: -1,
+            rx_dropped: self.device.rx_dropped(),
+            eagain_retries: self.device.eagain_retries(),
+            connect_ms: 0,
+            route_exec_ms: 0,
         };
         if let Some(entry) = self.node.peers_by_public_key.iter().next() {
             let peer = entry.value();
@@ -339,4 +439,49 @@ pub fn start(
         ifname,
         mtu,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_read_buffer_strips_header_in_place() {
+        let packet: [u8; 20] = [
+            0x45, 0, 0, 20, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1,
+        ];
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(&utun::AF_INET.to_be_bytes());
+        buf[4..24].copy_from_slice(&packet);
+        let len = process_read_buffer(&mut buf, 24).expect("valid frame");
+        assert_eq!(len, 20);
+        assert_eq!(&buf[..20], &packet);
+    }
+
+    #[test]
+    fn process_read_buffer_rejects_malformed_frames() {
+        let mut buf = vec![0u8; 64];
+        assert_eq!(process_read_buffer(&mut buf, 3), None);
+        // Unknown AF header.
+        buf[0..4].copy_from_slice(&99u32.to_be_bytes());
+        buf[4] = 0x45;
+        assert_eq!(process_read_buffer(&mut buf, 5), None);
+        // AF_INET header with IPv6 payload nibble.
+        buf[0..4].copy_from_slice(&utun::AF_INET.to_be_bytes());
+        buf[4] = 0x60;
+        assert_eq!(process_read_buffer(&mut buf, 5), None);
+    }
+
+    #[test]
+    fn af_header_for_payload_maps_versions() {
+        assert_eq!(
+            af_header_for_payload(&[0x45, 0]).unwrap(),
+            utun::AF_INET.to_be_bytes()
+        );
+        assert_eq!(
+            af_header_for_payload(&[0x60, 0]).unwrap(),
+            utun::AF_INET6.to_be_bytes()
+        );
+        assert!(af_header_for_payload(&[0x10, 0]).is_err());
+    }
 }

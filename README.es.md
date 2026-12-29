@@ -47,7 +47,7 @@ Network Extension ni notarización.
 Abre Terminal y ejecuta:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/23b6d44a926c5200bd360c9c6d95bcd6e67098f2/scripts/install.sh | bash
 ```
 
 El script:
@@ -68,7 +68,7 @@ Keychain después de una actualización (ver [docs/KEYCHAIN.md](docs/KEYCHAIN.md
 ### Desinstalación con un comando
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/main/scripts/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/mikakostoev/amnezia-rs/23b6d44a926c5200bd360c9c6d95bcd6e67098f2/scripts/install.sh | bash -s -- --uninstall
 ```
 
 Detiene y elimina el LaunchDaemon del helper y sus archivos fijos, y borra

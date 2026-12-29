@@ -82,12 +82,26 @@ fn accepts_valid_all_params_awg31() {
 }
 
 #[test]
+fn zeroize_keys_wipes_vendor_key_material() {
+    let mut valid = validate_conf(&synthetic_conf()).expect("validates");
+    assert!(!valid.interface().private_key.is_empty());
+    assert!(valid.peers()[0].preshared_key.is_some());
+    valid.zeroize_keys();
+    assert!(valid.interface().private_key.is_empty());
+    assert_eq!(valid.interface().header_protection_key.as_deref(), Some(""));
+    assert!(valid.interface().mlkem512_private_key.is_none());
+    assert!(valid.peers()[0].public_key.is_empty());
+    assert_eq!(valid.peers()[0].preshared_key.as_deref(), Some(""));
+    for secret in [key(0x11), key(0x22), key(0x33), key(0x44)] {
+        assert!(!valid.interface().private_key.contains(&secret));
+        assert!(!valid.peers()[0].public_key.contains(&secret));
+    }
+}
+
+#[test]
 fn rejects_unknown_key_with_name_only() {
     let mut conf = synthetic_conf();
-    conf = conf.replace(
-        "[Peer]",
-        "SomeUnknownKey = super-secret-value\n\n[Peer]",
-    );
+    conf = conf.replace("[Peer]", "SomeUnknownKey = super-secret-value\n\n[Peer]");
     let err = validate_conf(&conf).expect_err("unknown key must be rejected");
     assert_eq!(err.kind, ConfigErrorKind::UnknownKey);
     assert_eq!(err.key.as_deref(), Some("SomeUnknownKey"));
@@ -142,7 +156,10 @@ fn rejects_missing_endpoint() {
 #[test]
 fn engine_errors_do_not_echo_values() {
     let secret_value = "not-an-ip-secretvalue";
-    let conf = synthetic_conf().replace("DNS = 192.0.2.53, 192.0.2.54", &format!("DNS = {secret_value}"));
+    let conf = synthetic_conf().replace(
+        "DNS = 192.0.2.53, 192.0.2.54",
+        &format!("DNS = {secret_value}"),
+    );
     let err = validate_conf(&conf).expect_err("bad DNS value must be rejected");
     let text = err.to_string();
     assert!(!text.contains(secret_value), "error leaked value: {text}");
@@ -213,7 +230,10 @@ fn rejects_missing_address_or_allowed_ips() {
     let err = validate_conf(&conf).expect_err("Address is required");
     assert_eq!(err.kind, ConfigErrorKind::MissingRequired);
 
-    let conf = synthetic_conf().replace("AllowedIPs = 0.0.0.0/0, 192.0.2.0/24", "AllowedIPs = not-an-ip");
+    let conf = synthetic_conf().replace(
+        "AllowedIPs = 0.0.0.0/0, 192.0.2.0/24",
+        "AllowedIPs = not-an-ip",
+    );
     let err = validate_conf(&conf).expect_err("bad AllowedIPs must be rejected");
     assert_eq!(err.kind, ConfigErrorKind::InvalidValue);
 }
@@ -324,14 +344,20 @@ fn accepts_ipv6_endpoint_address_dns_and_allowed_ips() {
             "AllowedIPs = 0.0.0.0/0, 192.0.2.0/24",
             "AllowedIPs = ::/0, 2001:db8::/32",
         )
-        .replace("Endpoint = 192.0.2.10:51820", "Endpoint = [2001:db8::1]:51820");
+        .replace(
+            "Endpoint = 192.0.2.10:51820",
+            "Endpoint = [2001:db8::1]:51820",
+        );
     let valid = validate_conf(&conf).expect("IPv6 synthetic config must validate");
     let summary = valid.summary();
     assert_eq!(summary.endpoint, "[2001:db8::1]:51820");
     assert_eq!(summary.address_count, 1);
     assert_eq!(summary.dns_count, 2);
     assert_eq!(summary.allowed_ip_count, 2);
-    assert_eq!(valid.peers()[0].endpoint.unwrap().to_string(), "[2001:db8::1]:51820");
+    assert_eq!(
+        valid.peers()[0].endpoint.unwrap().to_string(),
+        "[2001:db8::1]:51820"
+    );
     let rendered = summary.to_string();
     for secret in [key(0x11), key(0x22), key(0x33), key(0x44)] {
         assert!(!rendered.contains(&secret));
@@ -356,10 +382,8 @@ fn rejects_malformed_endpoints_without_echoing_value() {
         "192.0.2.10:",
         "host with space:51820",
     ] {
-        let conf = synthetic_conf().replace(
-            "Endpoint = 192.0.2.10:51820",
-            &format!("Endpoint = {bad}"),
-        );
+        let conf =
+            synthetic_conf().replace("Endpoint = 192.0.2.10:51820", &format!("Endpoint = {bad}"));
         let err = validate_conf(&conf).expect_err("malformed endpoint must be rejected");
         assert_eq!(err.kind, ConfigErrorKind::InvalidValue, "endpoint={bad}");
         assert_eq!(err.key.as_deref(), Some("Endpoint"), "endpoint={bad}");
@@ -371,12 +395,38 @@ fn rejects_malformed_endpoints_without_echoing_value() {
 #[test]
 fn accepts_hostname_and_ipv4_endpoints() {
     for good in ["192.0.2.10:51820", "localhost:51820", "[2001:db8::1]:1"] {
-        let conf = synthetic_conf().replace(
-            "Endpoint = 192.0.2.10:51820",
-            &format!("Endpoint = {good}"),
-        );
+        let conf =
+            synthetic_conf().replace("Endpoint = 192.0.2.10:51820", &format!("Endpoint = {good}"));
         validate_conf(&conf).unwrap_or_else(|e| panic!("endpoint {good} rejected: {e}"));
     }
+}
+
+#[test]
+fn hostname_endpoint_resolves_with_ipv4_preference() {
+    let conf =
+        synthetic_conf().replace("Endpoint = 192.0.2.10:51820", "Endpoint = localhost:51820");
+    let valid = validate_conf(&conf).expect("localhost endpoint resolves");
+    assert_eq!(valid.summary().endpoint, "127.0.0.1:51820");
+    assert_eq!(
+        valid.peers()[0].endpoint.map(|a| a.to_string()).as_deref(),
+        Some("127.0.0.1:51820")
+    );
+}
+
+#[test]
+fn unresolvable_hostname_endpoint_rejected_without_echo() {
+    let host = "nonexistent-name-xyz.invalid";
+    let conf = synthetic_conf().replace(
+        "Endpoint = 192.0.2.10:51820",
+        &format!("Endpoint = {host}:51820"),
+    );
+    let err = validate_conf(&conf).expect_err("unresolvable endpoint rejected");
+    assert_eq!(err.kind, ConfigErrorKind::InvalidValue);
+    assert_eq!(err.key.as_deref(), Some("Endpoint"));
+    assert!(
+        !err.to_string().contains(host),
+        "error echoed hostname: {err}"
+    );
 }
 
 #[test]
@@ -394,10 +444,7 @@ fn rejects_invalid_ipv6_address_allowed_ips_and_dns() {
     assert_eq!(err.kind, ConfigErrorKind::InvalidValue);
     assert_eq!(err.key.as_deref(), Some("AllowedIPs"));
 
-    let bad_dns = synthetic_conf().replace(
-        "DNS = 192.0.2.53, 192.0.2.54",
-        "DNS = 2001:db8::zz",
-    );
+    let bad_dns = synthetic_conf().replace("DNS = 192.0.2.53, 192.0.2.54", "DNS = 2001:db8::zz");
     let err = validate_conf(&bad_dns).expect_err("invalid IPv6 DNS rejected");
     assert_eq!(err.kind, ConfigErrorKind::InvalidValue);
     assert_eq!(err.key.as_deref(), Some("DNS"));

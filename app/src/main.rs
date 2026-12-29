@@ -15,12 +15,14 @@ mod prefs;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use block2::RcBlock;
 use helper::{HelperError, HelperStatus};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
+    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSMenu, NSMenuItem,
+    NSStatusBar, NSStatusItem,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSObjectProtocol, NSString, NSTimer};
 use prefs::{Prefs, SplitPrefs};
@@ -30,9 +32,11 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const ERR_NOT_INSTALLED: &str = "Helper not installed - use Install Helper (admin)...";
@@ -131,6 +135,8 @@ struct Ivars {
     tx: RefCell<Option<Sender<Event>>>,
     rx: RefCell<Option<Receiver<Event>>>,
     stop: Arc<AtomicBool>,
+    poll_wake: Arc<(Mutex<()>, Condvar)>,
+    event_monitor: RefCell<Option<Retained<AnyObject>>>,
 }
 
 type RetainedItem = Retained<NSMenuItem>;
@@ -294,9 +300,15 @@ define_class!(
                 is_tunnel_active(&state)
             };
             if active {
-                let _ = helper::disconnect();
+                // Background disconnect (H5/H11): never block the UI on
+                // the helper's slow path; the daemon finishes cleanup
+                // independently even if this process exits first.
+                std::thread::spawn(|| {
+                    let _ = helper::disconnect();
+                });
             }
             self.ivars().stop.store(true, Ordering::Relaxed);
+            self.ivars().poll_wake.1.notify_all();
             NSApplication::sharedApplication(self.mtm()).terminate(None);
         }
 
@@ -387,6 +399,7 @@ impl Controller {
                         rx_bytes: 0,
                         tx_bytes: 0,
                         handshake_age_s: -1,
+                        ..HelperStatus::disconnected()
                     });
                 }
                 Event::ConnectDone(Err(HelperError::Unavailable)) => {
@@ -709,11 +722,7 @@ fn human(bytes: u64) -> String {
 }
 
 fn sanitize_profile_name(raw: &str) -> String {
-    let clean: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(128)
-        .collect();
+    let clean: String = raw.chars().filter(|c| !c.is_control()).take(128).collect();
     let trimmed = clean.trim().to_string();
     if trimmed.is_empty() {
         "config".to_string()
@@ -762,8 +771,8 @@ fn read_split_file(path: &Path) -> Result<Vec<String>, String> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let cidr = prefs::normalize_cidr(trimmed)
-            .map_err(|e| format!("bad line {}: {}", idx + 1, e))?;
+        let cidr =
+            prefs::normalize_cidr(trimmed).map_err(|e| format!("bad line {}: {}", idx + 1, e))?;
         if seen.insert(cidr.clone()) {
             out.push(cidr);
         }
@@ -855,16 +864,20 @@ fn connect_worker(name: &str, split: &SplitPrefs) -> Result<(), HelperError> {
     };
     let mut text = match String::from_utf8(bytes) {
         Ok(text) => text,
-        Err(_) => {
+        Err(e) => {
+            // H2: wipe the erroneous UTF-8 copy (secret material) before
+            // returning; the plain String drop would not zeroize it.
+            let mut bad = e.into_bytes();
+            utun_proto::wipe_bytes(&mut bad);
             return Err(HelperError::Other(
                 "saved profile is not valid UTF-8".to_string(),
-            ))
+            ));
         }
     };
-    if let Err(e) = utun_proto::config::validate_conf_named(&text, Some(name.to_string())) {
-        utun_proto::wipe_string(&mut text);
-        return Err(HelperError::Other(format!("invalid saved config: {e}")));
-    }
+    // No local validation (H8): the root helper is the validation
+    // authority at its IPC boundary and returns the same sanitized
+    // errors; validating twice only duplicated the parse cost. The
+    // standalone check-only CLI mode still validates locally.
     let mut b64 = STANDARD.encode(text.as_bytes());
     utun_proto::wipe_string(&mut text);
     let mut req = json!({ "op": "connect", "config_b64": &b64 });
@@ -893,6 +906,139 @@ fn repo_root_from_exe() -> Option<PathBuf> {
     }
 }
 
+/// sha256 hashes of the installer inputs, embedded at build time by
+/// `app/make-app.sh` (H3 trust chain). Empty in plain `cargo build` dev
+/// builds, in which case installation fails closed (see
+/// `verify_install_resources`).
+const EMBEDDED_INSTALL_SCRIPT_SHA256: &str = match option_env!("AMNEZIARS_INSTALL_SCRIPT_SHA256") {
+    Some(v) => v,
+    None => "",
+};
+const EMBEDDED_HELPER_BINARY_SHA256: &str = match option_env!("AMNEZIARS_HELPER_BINARY_SHA256") {
+    Some(v) => v,
+    None => "",
+};
+const EMBEDDED_HELPER_PLIST_SHA256: &str = match option_env!("AMNEZIARS_HELPER_PLIST_SHA256") {
+    Some(v) => v,
+    None => "",
+};
+
+/// Files the root installer will execute/install, and the containing
+/// `.app` bundle when running from one.
+#[derive(Debug, Clone)]
+struct InstallResources {
+    script: PathBuf,
+    helper: PathBuf,
+    plist: PathBuf,
+    bundle: Option<PathBuf>,
+}
+
+fn sha256_hex_of_file(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Fail-closed verification of the installer inputs against the hashes
+/// embedded at build time (H3). Empty expected hashes (dev builds not
+/// produced by make-app.sh) and any mismatch refuse installation, so a
+/// tampered file under ~/Applications or in a repo checkout cannot be
+/// executed as root.
+fn verify_install_resources(
+    resources: &InstallResources,
+    expected_script: &str,
+    expected_helper: &str,
+    expected_plist: &str,
+) -> Result<(), String> {
+    for (label, path, expected) in [
+        ("install script", &resources.script, expected_script),
+        ("helper binary", &resources.helper, expected_helper),
+        ("plist template", &resources.plist, expected_plist),
+    ] {
+        if expected.is_empty() {
+            return Err(format!(
+                "{label} sha256 not embedded in this build - rebuild via app/make-app.sh"
+            ));
+        }
+        let actual = sha256_hex_of_file(path)?;
+        if actual != expected {
+            return Err(format!(
+                "{label} sha256 mismatch (expected {expected}, got {actual}) - refusing to install from tampered files"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Locate installer inputs: inside the signed `.app` bundle
+/// (`Contents/Resources`, produced by make-app.sh) when running bundled,
+/// otherwise the repo checkout layout (dev fallback, same verification).
+fn locate_install_resources() -> Result<InstallResources, String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
+    if let Some(macos_dir) = exe.parent() {
+        if let Some(contents_dir) = macos_dir.parent() {
+            if let Some(bundle_dir) = contents_dir.parent() {
+                let in_bundle = macos_dir.file_name().map(|n| n == "MacOS").unwrap_or(false)
+                    && contents_dir
+                        .file_name()
+                        .map(|n| n == "Contents")
+                        .unwrap_or(false)
+                    && bundle_dir.extension().map(|e| e == "app").unwrap_or(false);
+                if in_bundle {
+                    let resources_dir = contents_dir.join("Resources");
+                    let script = resources_dir.join("install-helper.sh");
+                    if script.is_file() {
+                        return Ok(InstallResources {
+                            script,
+                            helper: resources_dir.join("utun-helper"),
+                            plist: resources_dir.join("dev.amneziars.helper.plist"),
+                            bundle: Some(bundle_dir.to_path_buf()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let root = repo_root_from_exe()
+        .ok_or_else(|| "could not locate app bundle or repository root".to_string())?;
+    Ok(InstallResources {
+        script: root.join("scripts").join("install-helper.sh"),
+        helper: root.join("target/release/utun-helper"),
+        plist: root.join("helper/launchd/dev.amneziars.helper.plist"),
+        bundle: None,
+    })
+}
+
+fn verify_app_bundle_signature(bundle: &Path) -> Result<(), String> {
+    let output = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(bundle)
+        .output()
+        .map_err(|e| format!("could not run codesign: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(
+            "app bundle signature verification failed - refusing to install helper from a tampered bundle"
+                .to_string(),
+        )
+    }
+}
+
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -905,16 +1051,18 @@ fn applescript_literal(s: &str) -> Result<String, String> {
     Ok(format!("\"{escaped}\""))
 }
 
-fn osascript_install_script(root: &Path, uid: u32) -> Result<String, String> {
-    let script = root.join("scripts").join("install-helper.sh");
+fn osascript_install_script(
+    resources: &InstallResources,
+    uid: u32,
+    expected_script_sha256: &str,
+    expected_helper_sha256: &str,
+    expected_plist_sha256: &str,
+) -> Result<String, String> {
+    let script = &resources.script;
     if !script.is_file() {
         return Err("install script not found".to_string());
     }
-    let helper = root
-        .join("utun-proto")
-        .join("target")
-        .join("release")
-        .join("utun-helper");
+    let helper = &resources.helper;
     let helper_ready = helper.is_file()
         && helper
             .metadata()
@@ -926,10 +1074,16 @@ fn osascript_install_script(root: &Path, uid: u32) -> Result<String, String> {
     let script_str = script
         .to_str()
         .ok_or_else(|| "install script path is not valid UTF-8".to_string())?;
+    // The expected hashes travel with the command so the root script
+    // re-verifies them as root immediately before installing (H3): a
+    // swap between this check and the admin prompt still fails closed.
     let command = format!(
-        "/bin/bash {} --as-root --allowed-uid {}",
+        "/bin/bash {} --as-root --allowed-uid {} --expected-script-sha256 {} --expected-helper-sha256 {} --expected-plist-sha256 {}",
         shell_single_quote(script_str),
-        uid
+        uid,
+        expected_script_sha256,
+        expected_helper_sha256,
+        expected_plist_sha256
     );
     let literal = applescript_literal(&command)?;
     Ok(format!(
@@ -939,13 +1093,27 @@ fn osascript_install_script(root: &Path, uid: u32) -> Result<String, String> {
 }
 
 fn run_admin_install() -> Result<(), String> {
-    let root = repo_root_from_exe()
-        .ok_or_else(|| "could not locate repository root".to_string())?;
+    let resources = locate_install_resources()?;
+    verify_install_resources(
+        &resources,
+        EMBEDDED_INSTALL_SCRIPT_SHA256,
+        EMBEDDED_HELPER_BINARY_SHA256,
+        EMBEDDED_HELPER_PLIST_SHA256,
+    )?;
+    if let Some(bundle) = &resources.bundle {
+        verify_app_bundle_signature(bundle)?;
+    }
     let uid = unsafe { libc::getuid() };
     if uid == 0 {
         return Err("refusing to install helper from a root session".to_string());
     }
-    let script = osascript_install_script(&root, uid)?;
+    let script = osascript_install_script(
+        &resources,
+        uid,
+        EMBEDDED_INSTALL_SCRIPT_SHA256,
+        EMBEDDED_HELPER_BINARY_SHA256,
+        EMBEDDED_HELPER_PLIST_SHA256,
+    )?;
     let output = std::process::Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(&script)
@@ -974,8 +1142,10 @@ fn check_only(path: &Path) -> i32 {
     match read_config_file(path) {
         Ok((name, mut text)) => {
             match utun_proto::config::validate_conf_named(&text, Some(name.clone())) {
-                Ok(valid) => {
+                Ok(mut valid) => {
                     println!("Config is OK: profile '{}': {}", name, valid.summary());
+                    // H2: wipe vendor key strings before the wrapper drops.
+                    valid.zeroize_keys();
                     utun_proto::wipe_string(&mut text);
                     0
                 }
@@ -990,6 +1160,21 @@ fn check_only(path: &Path) -> i32 {
             println!("Error: {e}");
             1
         }
+    }
+}
+
+/// Adaptive poll cadence (H5): fast while a tunnel is up/connecting,
+/// slow when disconnected, slowest when the helper is absent. The 5 s
+/// ceiling stays under the helper's 15 s idle read timeout, so the
+/// poller's persistent connection is not reaped between polls.
+fn poll_interval(result: &Result<HelperStatus, HelperError>) -> Duration {
+    match result {
+        Ok(status) if status.state == "connected" || status.state == "connecting" => {
+            Duration::from_millis(500)
+        }
+        Ok(_) => Duration::from_secs(2),
+        Err(HelperError::Unavailable) => Duration::from_secs(5),
+        Err(HelperError::Other(_)) => Duration::from_secs(2),
     }
 }
 
@@ -1010,17 +1195,14 @@ fn main() {
     };
 
     let controller = Controller::new(mtm);
-    controller
-        .ivars()
-        .state
-        .replace(State {
-            prefs: initial_prefs,
-            helper: helper_conn,
-            connect_pending: false,
-            install_running: false,
-            pending_connect_after_install: false,
-            notice: None,
-        });
+    controller.ivars().state.replace(State {
+        prefs: initial_prefs,
+        helper: helper_conn,
+        connect_pending: false,
+        install_running: false,
+        pending_connect_after_install: false,
+        notice: None,
+    });
     if prefs_migrated {
         controller
             .ivars()
@@ -1046,8 +1228,7 @@ fn main() {
         import_item.setTarget(Some(any_controller));
     }
 
-    let profiles_menu =
-        NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Profiles"));
+    let profiles_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Profiles"));
     let profiles_item = make_item(mtm, "Profiles", None);
     profiles_item.setSubmenu(Some(&profiles_menu));
 
@@ -1072,8 +1253,7 @@ fn main() {
     unsafe {
         split_custom.setTarget(Some(any_controller));
     }
-    let split_submenu =
-        NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Split tunneling"));
+    let split_submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Split tunneling"));
     split_submenu.addItem(&split_full);
     split_submenu.addItem(&split_custom);
     let split_item = make_item(mtm, "Split tunneling", None);
@@ -1111,33 +1291,87 @@ fn main() {
         button.setTitle(ns_string!("○ AWG"));
     }
 
+    // Left click on the status icon toggles connect/disconnect directly;
+    // right click keeps opening the menu. The menu stays attached so AppKit
+    // handles right click natively, and a local event monitor swallows left
+    // mouse-down events that land on the status item button before the menu
+    // can open.
+    if let Some(button) = bar_item.button(mtm) {
+        let button = button.clone();
+        let controller_for_click = controller.clone();
+        let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            // SAFETY: AppKit passes a valid NSEvent pointer for the lifetime of
+            // the callback; we only read it.
+            let ev = unsafe { event.as_ref() };
+            let Some(mtm) = MainThreadMarker::new() else {
+                return event.as_ptr();
+            };
+            let same_window = match (ev.window(mtm), button.window()) {
+                (Some(event_window), Some(button_window)) => {
+                    event_window.windowNumber() == button_window.windowNumber()
+                }
+                _ => false,
+            };
+            if same_window {
+                let point = button.convertPoint_fromView(ev.locationInWindow(), None);
+                let bounds = button.bounds();
+                let inside = point.x >= bounds.origin.x
+                    && point.x <= bounds.origin.x + bounds.size.width
+                    && point.y >= bounds.origin.y
+                    && point.y <= bounds.origin.y + bounds.size.height;
+                if inside {
+                    // SAFETY: selector `toggleAction:` is defined on Controller
+                    // and runs on the main thread here (local event monitor).
+                    let _: () = unsafe {
+                        msg_send![&*controller_for_click, toggleAction: std::ptr::null::<AnyObject>()]
+                    };
+                    return std::ptr::null_mut();
+                }
+            }
+            event.as_ptr()
+        });
+        // SAFETY: AppKit copies the handler block and invokes it on the main
+        // thread for matching events only.
+        let monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                NSEventMask::LeftMouseDown,
+                &handler,
+            )
+        };
+        controller.ivars().event_monitor.replace(monitor);
+    }
+
     controller.ivars().bar_item.replace(Some(bar_item));
     controller.ivars().status_item.replace(Some(status_item));
     controller.ivars().toggle_item.replace(Some(toggle_item));
-    controller.ivars().profiles_menu.replace(Some(profiles_menu));
+    controller
+        .ivars()
+        .profiles_menu
+        .replace(Some(profiles_menu));
     controller.ivars().split_full.replace(Some(split_full));
     controller.ivars().split_custom.replace(Some(split_custom));
 
     controller.rebuild_profiles_menu();
     controller.refresh_ui();
 
-    // Background status poller (0.5 s); UI updates stay on the main thread.
+    // Background status poller on a Condvar (H5): waits with an adaptive
+    // timeout instead of the old 10 x 50 ms sleep loop. UI updates stay
+    // on the main thread via the event channel.
     let stop_flag = controller.ivars().stop.clone();
+    let poll_wake = controller.ivars().poll_wake.clone();
     let poll_tx = tx;
     std::thread::spawn(move || loop {
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
         let result = helper::status();
+        let interval = poll_interval(&result);
         if poll_tx.send(Event::Poll(result)).is_err() {
             break;
         }
-        for _ in 0..10 {
-            if stop_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let (lock, cond) = &*poll_wake;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cond.wait_timeout(guard, interval);
     });
 
     let _timer = unsafe {
@@ -1156,6 +1390,76 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_interval_adapts_to_helper_state() {
+        use std::time::Duration as StdDuration;
+        let connected = Ok(HelperStatus {
+            state: "connected".to_string(),
+            ..HelperStatus::disconnected()
+        });
+        assert_eq!(poll_interval(&connected), StdDuration::from_millis(500));
+        let connecting = Ok(HelperStatus {
+            state: "connecting".to_string(),
+            ..HelperStatus::disconnected()
+        });
+        assert_eq!(poll_interval(&connecting), StdDuration::from_millis(500));
+        assert_eq!(
+            poll_interval(&Ok(HelperStatus::disconnected())),
+            StdDuration::from_secs(2)
+        );
+        assert_eq!(
+            poll_interval(&Err(HelperError::Unavailable)),
+            StdDuration::from_secs(5)
+        );
+        assert_eq!(
+            poll_interval(&Err(HelperError::Other("x".to_string()))),
+            StdDuration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn install_resource_verification_refuses_tampered_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "amnezia-install-verify-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("install-helper.sh");
+        let helper = dir.join("utun-helper");
+        let plist = dir.join("dev.amneziars.helper.plist");
+        fs::write(&script, "#!/bin/bash\necho original\n").unwrap();
+        fs::write(&helper, b"fake-helper-binary").unwrap();
+        fs::write(&plist, "<plist>original</plist>").unwrap();
+        let resources = InstallResources {
+            script: script.clone(),
+            helper: helper.clone(),
+            plist: plist.clone(),
+            bundle: None,
+        };
+        let hs = sha256_hex_of_file(&script).unwrap();
+        let hh = sha256_hex_of_file(&helper).unwrap();
+        let hp = sha256_hex_of_file(&plist).unwrap();
+        assert_eq!(hs.len(), 64);
+        assert!(verify_install_resources(&resources, &hs, &hh, &hp).is_ok());
+
+        // Tamper simulation (H3 acceptance): any changed installer input
+        // must refuse installation.
+        fs::write(&script, "#!/bin/bash\necho TAMPERED\n").unwrap();
+        let err = verify_install_resources(&resources, &hs, &hh, &hp).unwrap_err();
+        assert!(err.contains("mismatch"), "unexpected error: {err}");
+        assert!(err.contains("install script"), "unexpected error: {err}");
+        fs::write(&script, "#!/bin/bash\necho original\n").unwrap();
+        fs::write(&helper, b"tampered-helper").unwrap();
+        let err = verify_install_resources(&resources, &hs, &hh, &hp).unwrap_err();
+        assert!(err.contains("helper binary"), "unexpected error: {err}");
+
+        // Missing embedded hashes (plain cargo dev build) fail closed.
+        let err = verify_install_resources(&resources, "", "", "").unwrap_err();
+        assert!(err.contains("not embedded"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn applescript_escaping_roundtrips_quotes_and_backslashes() {
@@ -1199,6 +1503,7 @@ mod tests {
             rx_bytes: 1024,
             tx_bytes: 2048,
             handshake_age_s: -1,
+            ..HelperStatus::disconnected()
         });
         assert_eq!(status_line(&state), "Connecting to p1...");
         assert_eq!(icon_for(&state), "◐ AWG");
@@ -1207,6 +1512,7 @@ mod tests {
             rx_bytes: 1024,
             tx_bytes: 2048,
             handshake_age_s: 3,
+            ..HelperStatus::disconnected()
         });
         assert_eq!(
             status_line(&state),

@@ -199,10 +199,6 @@ fn active_session_zeroizes_retained_config_and_drops() {
     assert_eq!(session.options(), &options);
 
     session.zeroize_in_place();
-    assert!(session
-        .config_text()
-        .as_bytes()
-        .iter()
-        .all(|&b| b == 0));
+    assert!(session.config_text().as_bytes().iter().all(|&b| b == 0));
     drop(session);
 }
