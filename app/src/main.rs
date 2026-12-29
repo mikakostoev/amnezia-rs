@@ -33,7 +33,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::sync::{Condvar, Mutex};
@@ -59,6 +59,7 @@ struct State {
     prefs: Prefs,
     helper: HelperConn,
     connect_pending: bool,
+    disconnect_pending: bool,
     install_running: bool,
     pending_connect_after_install: bool,
     notice: Option<Notice>,
@@ -70,6 +71,7 @@ impl Default for State {
             prefs: Prefs::default(),
             helper: HelperConn::Unknown,
             connect_pending: false,
+            disconnect_pending: false,
             install_running: false,
             pending_connect_after_install: false,
             notice: None,
@@ -115,9 +117,18 @@ impl State {
 }
 
 enum Event {
-    Poll(Result<HelperStatus, HelperError>),
-    ConnectDone(Result<(), HelperError>),
-    DisconnectDone(Result<(), HelperError>),
+    Poll {
+        gen: u64,
+        result: Result<HelperStatus, HelperError>,
+    },
+    ConnectDone {
+        gen: u64,
+        result: Result<(), HelperError>,
+    },
+    DisconnectDone {
+        gen: u64,
+        result: Result<(), HelperError>,
+    },
     InstallDone(Result<(), String>),
 }
 
@@ -135,8 +146,18 @@ struct Ivars {
     tx: RefCell<Option<Sender<Event>>>,
     rx: RefCell<Option<Receiver<Event>>>,
     stop: Arc<AtomicBool>,
-    poll_wake: Arc<(Mutex<()>, Condvar)>,
+    poll_wake: Arc<(Mutex<bool>, Condvar)>,
+    /// Monotonic generation of user actions and applied results. Worker and
+    /// poller events carry the generation they were produced for; anything
+    /// stale (superseded by a newer click) is dropped instead of overwriting
+    /// fresher UI state.
+    version: Arc<AtomicU64>,
     event_monitor: RefCell<Option<Retained<AnyObject>>>,
+    /// Last titles pushed to AppKit so periodic refreshes skip redundant
+    /// string allocations and redraws while nothing changed.
+    last_icon: RefCell<String>,
+    last_line: RefCell<String>,
+    last_toggle: RefCell<String>,
 }
 
 type RetainedItem = Retained<NSMenuItem>;
@@ -319,6 +340,16 @@ define_class!(
                 self.refresh_ui();
             }));
         }
+
+        /// Worker completion nudge: wakes the UI immediately when an action
+        /// finishes instead of waiting for the next 0.5 s timer tick.
+        #[unsafe(method(nudgeMain:))]
+        fn nudge_main(&self, _sender: Option<&AnyObject>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.drain_events();
+                self.refresh_ui();
+            }));
+        }
     }
 );
 
@@ -334,6 +365,24 @@ impl Controller {
         self.refresh_ui();
     }
 
+    /// Bumps the generation so events from superseded actions / in-flight
+    /// polls are ignored, and wakes the poller for an immediate fresh probe.
+    fn begin_action(&self) -> u64 {
+        let gen = self.ivars().version.fetch_add(1, Ordering::SeqCst) + 1;
+        self.wake_poller();
+        gen
+    }
+
+    fn wake_poller(&self) {
+        let (lock, cond) = &*self.ivars().poll_wake;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cond.notify_all();
+    }
+
+    fn worker_addr(&self) -> usize {
+        self as *const Controller as usize
+    }
+
     fn start_connect(&self) {
         let (name, split) = {
             let mut state = self.ivars().state.borrow_mut();
@@ -343,17 +392,21 @@ impl Controller {
             };
             state.clear_notice();
             state.connect_pending = true;
+            state.disconnect_pending = false;
             (name, state.prefs.split.clone())
         };
+        let gen = self.begin_action();
         let Some(tx) = self.ivars().tx.borrow().clone() else {
             let mut state = self.ivars().state.borrow_mut();
             state.connect_pending = false;
             state.set_error("internal error: worker channel unavailable");
             return;
         };
+        let addr = self.worker_addr();
         std::thread::spawn(move || {
             let result = connect_worker(&name, &split);
-            let _ = tx.send(Event::ConnectDone(result));
+            let _ = tx.send(Event::ConnectDone { gen, result });
+            nudge_main_thread(addr);
         });
     }
 
@@ -361,13 +414,21 @@ impl Controller {
         {
             let mut state = self.ivars().state.borrow_mut();
             state.clear_notice();
+            state.disconnect_pending = true;
+            state.connect_pending = false;
         }
+        let gen = self.begin_action();
         let Some(tx) = self.ivars().tx.borrow().clone() else {
+            let mut state = self.ivars().state.borrow_mut();
+            state.disconnect_pending = false;
+            state.set_error("internal error: worker channel unavailable");
             return;
         };
+        let addr = self.worker_addr();
         std::thread::spawn(move || {
             let result = helper::disconnect();
-            let _ = tx.send(Event::DisconnectDone(result));
+            let _ = tx.send(Event::DisconnectDone { gen, result });
+            nudge_main_thread(addr);
         });
     }
 
@@ -380,75 +441,133 @@ impl Controller {
                     None => break,
                 }
             };
-            let mut state = self.ivars().state.borrow_mut();
             match event {
-                Event::Poll(Ok(status)) => {
-                    state.helper = HelperConn::Ok(status);
+                Event::Poll { gen, result } => {
+                    if !event_is_current(gen, self.ivars().version.load(Ordering::SeqCst)) {
+                        continue;
+                    }
+                    let mut state = self.ivars().state.borrow_mut();
+                    match result {
+                        Ok(status) => state.helper = HelperConn::Ok(status),
+                        Err(HelperError::Unavailable) => state.helper = HelperConn::Unavailable,
+                        Err(HelperError::Other(msg)) => {
+                            state.helper = HelperConn::Error(sanitize_message(&msg))
+                        }
+                    }
                 }
-                Event::Poll(Err(HelperError::Unavailable)) => {
-                    state.helper = HelperConn::Unavailable;
-                }
-                Event::Poll(Err(HelperError::Other(msg))) => {
-                    state.helper = HelperConn::Error(sanitize_message(&msg));
-                }
-                Event::ConnectDone(Ok(())) => {
-                    state.connect_pending = false;
-                    state.clear_notice();
-                    state.helper = HelperConn::Ok(HelperStatus {
-                        state: "connected".to_string(),
-                        rx_bytes: 0,
-                        tx_bytes: 0,
-                        handshake_age_s: -1,
-                        ..HelperStatus::disconnected()
-                    });
-                }
-                Event::ConnectDone(Err(HelperError::Unavailable)) => {
-                    state.connect_pending = false;
-                    state.helper = HelperConn::Unavailable;
-                    if !state.install_running {
-                        // First Connect on a fresh Mac: offer the one-time
-                        // admin install right away, then connect automatically.
-                        state.install_running = true;
-                        state.pending_connect_after_install = true;
-                        state.connect_pending = true;
-                        state.set_info_sticky(
-                            "Helper not installed - installing... (enter your Mac password)",
-                        );
+                Event::ConnectDone { gen, result } => {
+                    if !event_is_current(gen, self.ivars().version.load(Ordering::SeqCst)) {
+                        continue;
+                    }
+                    // Mark the result as applied so any poll that started
+                    // before this completion cannot roll the UI back.
+                    self.ivars().version.fetch_add(1, Ordering::SeqCst);
+                    let mut install_now = false;
+                    {
+                        let mut state = self.ivars().state.borrow_mut();
+                        match result {
+                            Ok(()) => {
+                                state.connect_pending = false;
+                                state.disconnect_pending = false;
+                                state.clear_notice();
+                                state.helper = HelperConn::Ok(HelperStatus {
+                                    state: "connected".to_string(),
+                                    rx_bytes: 0,
+                                    tx_bytes: 0,
+                                    handshake_age_s: -1,
+                                    ..HelperStatus::disconnected()
+                                });
+                            }
+                            Err(HelperError::Unavailable) => {
+                                state.connect_pending = false;
+                                state.disconnect_pending = false;
+                                state.helper = HelperConn::Unavailable;
+                                if !state.install_running {
+                                    // First Connect on a fresh Mac: offer the one-time
+                                    // admin install right away, then connect automatically.
+                                    state.install_running = true;
+                                    state.pending_connect_after_install = true;
+                                    state.connect_pending = true;
+                                    state.set_info_sticky(
+                                        "Helper not installed - installing... (enter your Mac password)",
+                                    );
+                                    install_now = true;
+                                }
+                            }
+                            Err(HelperError::Other(msg)) => {
+                                state.connect_pending = false;
+                                state.disconnect_pending = false;
+                                state.set_error(msg);
+                            }
+                        }
+                    }
+                    if install_now {
+                        let addr = self.worker_addr();
                         if let Some(tx) = self.ivars().tx.borrow().clone() {
                             std::thread::spawn(move || {
                                 let result = run_admin_install();
                                 let _ = tx.send(Event::InstallDone(result));
+                                nudge_main_thread(addr);
                             });
                         }
                     }
+                    self.wake_poller();
                 }
-                Event::ConnectDone(Err(HelperError::Other(msg))) => {
-                    state.connect_pending = false;
-                    state.set_error(msg);
-                }
-                Event::DisconnectDone(Ok(())) => {
-                    state.connect_pending = false;
-                    state.clear_notice();
-                    state.helper = HelperConn::Ok(HelperStatus::disconnected());
-                }
-                Event::DisconnectDone(Err(HelperError::Unavailable)) => {
-                    state.connect_pending = false;
-                    state.helper = HelperConn::Unavailable;
-                }
-                Event::DisconnectDone(Err(HelperError::Other(msg))) => {
-                    state.connect_pending = false;
-                    state.set_error(msg);
+                Event::DisconnectDone { gen, result } => {
+                    if !event_is_current(gen, self.ivars().version.load(Ordering::SeqCst)) {
+                        continue;
+                    }
+                    self.ivars().version.fetch_add(1, Ordering::SeqCst);
+                    {
+                        let mut state = self.ivars().state.borrow_mut();
+                        match result {
+                            Ok(()) => {
+                                state.connect_pending = false;
+                                state.disconnect_pending = false;
+                                state.clear_notice();
+                                state.helper = HelperConn::Ok(HelperStatus::disconnected());
+                            }
+                            Err(HelperError::Unavailable) => {
+                                state.connect_pending = false;
+                                state.disconnect_pending = false;
+                                state.helper = HelperConn::Unavailable;
+                            }
+                            Err(HelperError::Other(msg)) => {
+                                state.connect_pending = false;
+                                state.disconnect_pending = false;
+                                state.set_error(msg);
+                            }
+                        }
+                    }
+                    self.wake_poller();
                 }
                 Event::InstallDone(Ok(())) => {
-                    state.install_running = false;
-                    let pending = std::mem::take(&mut state.pending_connect_after_install);
-                    if let Some(tx) = self.ivars().tx.borrow().clone() {
-                        if pending {
-                            let selected = state.prefs.selected.clone();
-                            let split = state.prefs.split.clone();
+                    self.ivars().version.fetch_add(1, Ordering::SeqCst);
+                    let addr = self.worker_addr();
+                    let (pending_connect, tx) = {
+                        let mut state = self.ivars().state.borrow_mut();
+                        state.install_running = false;
+                        let pending = std::mem::take(&mut state.pending_connect_after_install);
+                        let tx = self.ivars().tx.borrow().clone();
+                        (pending, tx)
+                    };
+                    let gen = self.ivars().version.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some(tx) = tx {
+                        if pending_connect {
+                            let (selected, split) = {
+                                let mut state = self.ivars().state.borrow_mut();
+                                let selected = state.prefs.selected.clone();
+                                let split = state.prefs.split.clone();
+                                if selected.is_some() {
+                                    state.clear_notice();
+                                    state.set_info_sticky("Starting helper...");
+                                } else {
+                                    state.connect_pending = false;
+                                    state.set_info("Helper installed");
+                                }
+                                (selected, split)
+                            };
                             if let Some(name) = selected {
-                                state.clear_notice();
-                                state.set_info_sticky("Starting helper...");
                                 std::thread::spawn(move || {
                                     // Wait briefly for launchd to create the socket,
                                     // then run the original Connect request.
@@ -461,37 +580,51 @@ impl Controller {
                                         std::thread::sleep(Duration::from_millis(100));
                                     }
                                     if !ready {
-                                        let _ = tx.send(Event::ConnectDone(Err(
-                                            HelperError::Other(
+                                        let _ = tx.send(Event::ConnectDone {
+                                            gen,
+                                            result: Err(HelperError::Other(
                                                 "Helper installed but not responding - check /var/log/amneziars-helper.log".to_string(),
-                                            ),
-                                        )));
+                                            )),
+                                        });
+                                        nudge_main_thread(addr);
                                         return;
                                     }
                                     let result = connect_worker(&name, &split);
-                                    let _ = tx.send(Event::ConnectDone(result));
+                                    let _ = tx.send(Event::ConnectDone { gen, result });
+                                    nudge_main_thread(addr);
                                 });
                             } else {
-                                state.connect_pending = false;
-                                state.set_info("Helper installed");
                                 std::thread::spawn(move || {
-                                    let _ = tx.send(Event::Poll(probe_status()));
+                                    let result = probe_status();
+                                    let _ = tx.send(Event::Poll { gen, result });
+                                    nudge_main_thread(addr);
                                 });
                             }
                         } else {
-                            state.set_info("Helper installed");
+                            {
+                                let mut state = self.ivars().state.borrow_mut();
+                                state.set_info("Helper installed");
+                            }
                             std::thread::spawn(move || {
-                                let _ = tx.send(Event::Poll(probe_status()));
+                                let result = probe_status();
+                                let _ = tx.send(Event::Poll { gen, result });
+                                nudge_main_thread(addr);
                             });
                         }
                     }
+                    self.wake_poller();
                 }
                 Event::InstallDone(Err(msg)) => {
+                    self.ivars().version.fetch_add(1, Ordering::SeqCst);
+                    let mut state = self.ivars().state.borrow_mut();
                     state.install_running = false;
                     state.connect_pending = false;
+                    state.disconnect_pending = false;
                     state.pending_connect_after_install = false;
                     state.helper = HelperConn::Unavailable;
                     state.set_error(msg);
+                    drop(state);
+                    self.wake_poller();
                 }
             }
         }
@@ -565,14 +698,26 @@ impl Controller {
         let ivars = self.ivars();
         if let Some(bar) = ivars.bar_item.borrow().as_ref() {
             if let Some(button) = bar.button(self.mtm()) {
-                button.setTitle(&NSString::from_str(icon));
+                let mut last = ivars.last_icon.borrow_mut();
+                if *last != icon {
+                    button.setTitle(&NSString::from_str(icon));
+                    *last = icon.to_string();
+                }
             }
         }
         if let Some(item) = ivars.status_item.borrow().as_ref() {
-            item.setTitle(&NSString::from_str(&line));
+            let mut last = ivars.last_line.borrow_mut();
+            if *last != line {
+                item.setTitle(&NSString::from_str(&line));
+                *last = line;
+            }
         }
         if let Some(item) = ivars.toggle_item.borrow().as_ref() {
-            item.setTitle(&NSString::from_str(toggle_title));
+            let mut last = ivars.last_toggle.borrow_mut();
+            if *last != toggle_title {
+                item.setTitle(&NSString::from_str(toggle_title));
+                *last = toggle_title.to_string();
+            }
         }
         if let Some(item) = ivars.split_full.borrow().as_ref() {
             item.setState(if full_on { 1 } else { 0 });
@@ -587,6 +732,28 @@ impl Controller {
         for (idx, item) in profile_items.iter().enumerate() {
             item.setState(if Some(idx) == selected_idx { 1 } else { 0 });
         }
+    }
+}
+
+/// Asks the main thread to drain events right away after a worker finishes.
+/// `addr` is the live Controller pointer (it outlives the app loop).
+fn nudge_main_thread(controller_addr: usize) {
+    if controller_addr == 0 {
+        return;
+    }
+    let obj = controller_addr as *mut AnyObject;
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: NSObject responds to performSelectorOnMainThread on the main
+    // run loop; the selector `nudgeMain:` is defined on Controller.
+    unsafe {
+        let _: () = msg_send![
+            obj,
+            performSelectorOnMainThread: sel!(nudgeMain:),
+            withObject: std::ptr::null::<AnyObject>(),
+            waitUntilDone: false
+        ];
     }
 }
 
@@ -626,7 +793,16 @@ fn sanitize_message(input: &str) -> String {
     }
 }
 
+/// Only events produced for the latest action generation (or the latest
+/// applied state) may touch the UI; older ones are stale.
+fn event_is_current(gen: u64, current: u64) -> bool {
+    gen == current
+}
+
 fn is_tunnel_active(state: &State) -> bool {
+    if state.disconnect_pending {
+        return false;
+    }
     if state.connect_pending {
         return true;
     }
@@ -647,7 +823,15 @@ fn status_line(state: &State) -> String {
     if let Some(notice) = &state.notice {
         return notice.text.clone();
     }
+    if state.disconnect_pending {
+        return "Disconnecting...".to_string();
+    }
     let selected = state.prefs.selected.as_ref();
+    if state.connect_pending {
+        if let Some(name) = selected {
+            return format!("Connecting to {}...", name);
+        }
+    }
     match &state.helper {
         HelperConn::Unknown => match selected {
             None => MSG_NO_PROFILE.to_string(),
@@ -687,23 +871,26 @@ fn status_line(state: &State) -> String {
 }
 
 fn icon_for(state: &State) -> &'static str {
+    // Optimistic feedback: pending flags win over the last helper snapshot so
+    // every click (and rapid toggle) shows its result immediately.
+    if state.disconnect_pending {
+        return "○ AWG";
+    }
+    if state.connect_pending {
+        return "◐ AWG";
+    }
     if let (HelperConn::Ok(status), Some(_)) = (&state.helper, &state.prefs.selected) {
         if status.state == "connected" && status.handshake_age_s >= 0 {
             return "● AWG";
         }
-        if state.connect_pending
-            || status.state == "connecting"
+        if status.state == "connecting"
             || (status.state == "connected" && status.handshake_age_s < 0)
         {
             return "◐ AWG";
         }
         return "○ AWG";
     }
-    if state.connect_pending {
-        "◐ AWG"
-    } else {
-        "○ AWG"
-    }
+    "○ AWG"
 }
 
 fn human(bytes: u64) -> String {
@@ -1199,6 +1386,7 @@ fn main() {
         prefs: initial_prefs,
         helper: helper_conn,
         connect_pending: false,
+        disconnect_pending: false,
         install_running: false,
         pending_connect_after_install: false,
         notice: None,
@@ -1359,19 +1547,36 @@ fn main() {
     // on the main thread via the event channel.
     let stop_flag = controller.ivars().stop.clone();
     let poll_wake = controller.ivars().poll_wake.clone();
+    let version_flag = controller.ivars().version.clone();
     let poll_tx = tx;
     std::thread::spawn(move || loop {
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
+        let gen_before = version_flag.load(Ordering::SeqCst);
         let result = helper::status();
         let interval = poll_interval(&result);
-        if poll_tx.send(Event::Poll(result)).is_err() {
+        // Drop the sample if an action started or finished while we probed:
+        // a fresher probe (triggered by wake_poller) will replace it.
+        if version_flag.load(Ordering::SeqCst) == gen_before
+            && poll_tx
+                .send(Event::Poll {
+                    gen: gen_before,
+                    result,
+                })
+                .is_err()
+        {
             break;
         }
         let (lock, cond) = &*poll_wake;
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = cond.wait_timeout(guard, interval);
+        let mut wake = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !*wake {
+            wake = cond
+                .wait_timeout(wake, interval)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        *wake = false;
     });
 
     let _timer = unsafe {
@@ -1519,6 +1724,73 @@ mod tests {
             "Connected: p1 | in 1.0 KB | out 2.0 KB | full tunnel"
         );
         assert_eq!(icon_for(&state), "● AWG");
+    }
+
+    #[test]
+    fn disconnect_pending_updates_icon_and_toggle_immediately() {
+        let mut state = State {
+            prefs: Prefs {
+                profiles: vec!["p1".into()],
+                selected: Some("p1".into()),
+                ..Prefs::default()
+            },
+            helper: HelperConn::Ok(HelperStatus {
+                state: "connected".into(),
+                handshake_age_s: 1,
+                ..HelperStatus::disconnected()
+            }),
+            ..State::default()
+        };
+        assert_eq!(icon_for(&state), "● AWG");
+        assert!(is_tunnel_active(&state));
+
+        // Click 1: disconnect is shown optimistically before any worker reply.
+        state.disconnect_pending = true;
+        assert_eq!(icon_for(&state), "○ AWG");
+        assert_eq!(status_line(&state), "Disconnecting...");
+        assert!(!is_tunnel_active(&state));
+
+        // Click 2 (rapid): starts connecting again, pending flags flip.
+        state.disconnect_pending = false;
+        state.connect_pending = true;
+        assert_eq!(icon_for(&state), "◐ AWG");
+        assert_eq!(status_line(&state), "Connecting to p1...");
+        assert!(is_tunnel_active(&state));
+
+        // Connect completed: no pending flags left.
+        state.connect_pending = false;
+        state.helper = HelperConn::Ok(HelperStatus {
+            state: "connected".into(),
+            handshake_age_s: 1,
+            ..HelperStatus::disconnected()
+        });
+        assert_eq!(icon_for(&state), "● AWG");
+    }
+
+    #[test]
+    fn stale_generations_are_rejected() {
+        assert!(event_is_current(7, 7));
+        assert!(!event_is_current(6, 7));
+        assert!(!event_is_current(8, 7));
+    }
+
+    #[test]
+    fn rapid_toggle_pending_flags_are_exclusive() {
+        let mut state = State::default();
+        state.prefs.selected = Some("p1".into());
+        state.prefs.profiles = vec!["p1".into()];
+        state.helper = HelperConn::Ok(HelperStatus::disconnected());
+
+        state.connect_pending = true;
+        state.disconnect_pending = false;
+        assert_eq!(icon_for(&state), "◐ AWG");
+        state.disconnect_pending = true;
+        state.connect_pending = false;
+        assert_eq!(icon_for(&state), "○ AWG");
+        assert_eq!(status_line(&state), "Disconnecting...");
+        state.disconnect_pending = false;
+        state.connect_pending = true;
+        assert_eq!(icon_for(&state), "◐ AWG");
     }
 
     #[test]
