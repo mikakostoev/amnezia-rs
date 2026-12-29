@@ -1,3 +1,5 @@
+**English** · [Русский](README.ru.md) · [Español](README.es.md) · [中文](README.zh.md)
+
 # AmneziaRust
 
 A minimal unofficial macOS menu bar client for Amnezia Premium `.conf` files
