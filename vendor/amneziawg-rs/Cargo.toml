@@ -1,0 +1,83 @@
+[package]
+name = "Wireguard-W-RS"
+version = "1.0.1"
+edition = "2024"
+authors = ["NanoBee Internet Security Service"]
+
+[dependencies]
+smol = "2.0"
+dashmap = "5.5"
+chrono = "0.4"
+futures-lite = "2.0"
+async-trait = "0.1"
+bytes = "1.5"
+base64 = "0.21"
+log = "0.4"
+env_logger = "0.10"
+rand = "0.8"
+num_cpus = "1.16"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+chacha20poly1305 = "0.10"
+chacha20 = "0.9"
+blake2 = "0.10"
+hmac = "0.12"
+digest = "0.10"
+ipnet = "2.9"
+ctrlc = { version = "3.4", features = ["termination"] }
+patricia_tree = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ratatui = { version = "0.29", optional = true }
+# Pure-Rust deflate (flate2 + zlib-rs): zip import in the TUI, no C code.
+zip = { version = "9.6", default-features = false, features = ["deflate"], optional = true }
+smoltcp = "0.12"
+
+moka = { version = "0.12", features = ["sync"] }
+rayon = "1.10"
+arc-swap = "1.7"
+thiserror = "2.0"
+parking_lot = "0.12"
+
+socket2 = { version = "0.5", features = ["all"] }
+
+ml-kem = { version = "0.3.2", features = ["getrandom", "zeroize"], optional = true }
+zeroize = { version = "1.8", features = ["derive"], optional = true }
+
+pyo3 = { version = "0.28", features = ["extension-module"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_System_Rpc", "Win32_System_Threading"] }
+wintun-bindings = { version = "0.7.40", features = ["verify_binary_signature"] }
+
+[features]
+default = ["cli", "amnezia", "pqc"]
+cli = []
+amnezia = []
+# Short alias for `amnezia`.
+awg = ["amnezia"]
+python = ["dep:pyo3", "c-api"]
+native-windows = ["c-api"]
+c-api = []
+csharp = ["c-api"]
+# ML-KEM-512/768 hybrid handshake (prototype, on by default; disable with
+# --no-default-features for minimal/MCU builds).
+pqc = ["dep:ml-kem", "dep:zeroize"]
+# Terminal UI application (amneziawg-rs-tui): Windows and Linux.
+tui = ["amnezia", "dep:ratatui", "dep:zip"]
+
+[lib]
+name = "nblib_awg"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "wireguard-w-rs"
+path = "src/bin/main.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "amneziawg-rs-tui"
+path = "src/bin/tui/main.rs"
+required-features = ["tui"]

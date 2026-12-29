@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchDaemon template for the root AmneziaWG utun helper (legacy path, macOS 12+).
+  Installed by scripts/install-helper.sh to:
+    /Library/LaunchDaemons/dev.amneziars.helper.plist  (root:wheel 0644)
+
+  The <ALLOWED_UID> placeholder in the ProgramArguments string is XML-escaped
+  in the value below so this template is a valid plist. The install script
+  replaces it with the numeric uid of the invoking (non-root) user.
+  The helper only accepts IPC connections from that uid. Do not put config
+  contents or keys in this file.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.amneziars.helper</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/amneziars-helper</string>
+        <string>serve</string>
+        <string>--socket</string>
+        <string>/var/run/amneziars-helper.sock</string>
+        <string>--allowed-uid</string>
+        <string>&lt;ALLOWED_UID&gt;</string>
+    </array>
+
+    <key>UserName</key>
+    <string>root</string>
+    <key>GroupName</key>
+    <string>wheel</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>ExitTimeOut</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/amneziars-helper.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/amneziars-helper.log</string>
+</dict>
+</plist>

@@ -1,0 +1,1226 @@
+//! AmneziaRust menu bar app.
+//!
+//! Pure client of the root `utun-helper` over `/var/run/amneziars-helper.sock`.
+//! No Network Extension, no SOCKS/system proxy, no embedded VPN engine:
+//! profiles live in the macOS Keychain, non-secret preferences in
+//! `~/Library/Application Support/AmneziaRust/prefs.json`, and all tunnel
+//! work happens in the helper.
+//!
+//! CLI check-only mode:
+//!   amnezia-menubar /path/to/file.conf   — validate and print a safe summary.
+
+mod helper;
+mod keychain;
+mod prefs;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use helper::{HelperError, HelperStatus};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, Sel};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
+};
+use objc2_foundation::{ns_string, MainThreadMarker, NSObjectProtocol, NSString, NSTimer};
+use prefs::{Prefs, SplitPrefs};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const ERR_NOT_INSTALLED: &str = "Helper not installed - use Install Helper (admin)...";
+const MSG_NO_PROFILE: &str = "Import an Amnezia Premium .conf first";
+const MSG_REIMPORT_ONCE: &str = "Re-import your .conf once (Keychain storage upgraded)";
+
+enum HelperConn {
+    Unknown,
+    Unavailable,
+    Error(String),
+    Ok(HelperStatus),
+}
+
+struct Notice {
+    text: String,
+    expires_at: Option<Instant>,
+}
+
+struct State {
+    prefs: Prefs,
+    helper: HelperConn,
+    connect_pending: bool,
+    install_running: bool,
+    pending_connect_after_install: bool,
+    notice: Option<Notice>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            prefs: Prefs::default(),
+            helper: HelperConn::Unknown,
+            connect_pending: false,
+            install_running: false,
+            pending_connect_after_install: false,
+            notice: None,
+        }
+    }
+}
+
+impl State {
+    fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
+    fn set_error(&mut self, message: impl AsRef<str>) {
+        self.notice = Some(Notice {
+            text: format!("Error: {}", sanitize_message(message.as_ref())),
+            expires_at: None,
+        });
+    }
+
+    fn set_info(&mut self, message: impl AsRef<str>) {
+        self.notice = Some(Notice {
+            text: sanitize_message(message.as_ref()),
+            expires_at: Some(Instant::now() + Duration::from_secs(4)),
+        });
+    }
+
+    fn set_info_sticky(&mut self, message: impl AsRef<str>) {
+        self.notice = Some(Notice {
+            text: sanitize_message(message.as_ref()),
+            expires_at: None,
+        });
+    }
+
+    fn prune_notice(&mut self) {
+        if let Some(notice) = &self.notice {
+            if let Some(until) = notice.expires_at {
+                if Instant::now() >= until {
+                    self.notice = None;
+                }
+            }
+        }
+    }
+}
+
+enum Event {
+    Poll(Result<HelperStatus, HelperError>),
+    ConnectDone(Result<(), HelperError>),
+    DisconnectDone(Result<(), HelperError>),
+    InstallDone(Result<(), String>),
+}
+
+#[derive(Default)]
+struct Ivars {
+    state: RefCell<State>,
+    bar_item: RefCell<Option<RetainedBarItem>>,
+    status_item: RefCell<Option<RetainedItem>>,
+    toggle_item: RefCell<Option<RetainedItem>>,
+    profiles_menu: RefCell<Option<Retained<NSMenu>>>,
+    profile_items: RefCell<Vec<RetainedItem>>,
+    remove_profile_item: RefCell<Option<RetainedItem>>,
+    split_full: RefCell<Option<RetainedItem>>,
+    split_custom: RefCell<Option<RetainedItem>>,
+    tx: RefCell<Option<Sender<Event>>>,
+    rx: RefCell<Option<Receiver<Event>>>,
+    stop: Arc<AtomicBool>,
+}
+
+type RetainedItem = Retained<NSMenuItem>;
+type RetainedBarItem = Retained<NSStatusItem>;
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Ivars]
+    struct Controller;
+
+    unsafe impl NSObjectProtocol for Controller {}
+
+    impl Controller {
+        #[unsafe(method(importAction:))]
+        fn import_action(&self, _sender: Option<&AnyObject>) {
+            self.run(|| {
+                let changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    do_import(&mut state)
+                };
+                if changed {
+                    self.rebuild_profiles_menu();
+                }
+            });
+        }
+
+        #[unsafe(method(toggleAction:))]
+        fn toggle_action(&self, _sender: Option<&AnyObject>) {
+            self.run(|| {
+                let active = {
+                    let state = self.ivars().state.borrow();
+                    is_tunnel_active(&state)
+                };
+                if active {
+                    self.start_disconnect();
+                } else {
+                    self.start_connect();
+                }
+            });
+        }
+
+        #[unsafe(method(profileAction:))]
+        fn profile_action(&self, sender: Option<&AnyObject>) {
+            let idx = sender
+                .and_then(|obj| obj.downcast_ref::<NSMenuItem>())
+                .map(|item| item.tag() as usize);
+            self.run(|| {
+                let Some(idx) = idx else {
+                    return;
+                };
+                let mut state = self.ivars().state.borrow_mut();
+                let Some(name) = state.prefs.profiles.get(idx).cloned() else {
+                    return;
+                };
+                if is_tunnel_active(&state) {
+                    state.set_info("Disconnect first to switch profile");
+                    return;
+                }
+                state.clear_notice();
+                state.prefs.selected = Some(name);
+                if let Err(e) = prefs::save_prefs(&state.prefs) {
+                    state.set_error(format!("could not save preferences: {e}"));
+                }
+            });
+        }
+
+        #[unsafe(method(removeProfileAction:))]
+        fn remove_profile_action(&self, _sender: Option<&AnyObject>) {
+            self.run(|| {
+                let changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    do_remove_current(&mut state)
+                };
+                if changed {
+                    self.rebuild_profiles_menu();
+                }
+            });
+        }
+
+        #[unsafe(method(splitFullAction:))]
+        fn split_full_action(&self, _sender: Option<&AnyObject>) {
+            self.run(|| {
+                let mut state = self.ivars().state.borrow_mut();
+                let active = is_tunnel_active(&state);
+                state.clear_notice();
+                state.prefs.split = SplitPrefs::Full;
+                match prefs::save_prefs(&state.prefs) {
+                    Ok(()) => {
+                        if active {
+                            state.set_info("Reconnect to apply split settings");
+                        }
+                    }
+                    Err(e) => state.set_error(format!("could not save preferences: {e}")),
+                }
+            });
+        }
+
+        #[unsafe(method(splitCustomAction:))]
+        fn split_custom_action(&self, _sender: Option<&AnyObject>) {
+            self.run(|| {
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Address list (.txt)", &["txt"])
+                    .set_title("Addresses file - one IP or IP/prefix per line")
+                    .pick_file()
+                else {
+                    return;
+                };
+                match read_split_file(&path) {
+                    Ok(cidrs) => {
+                        let mut state = self.ivars().state.borrow_mut();
+                        let active = is_tunnel_active(&state);
+                        state.clear_notice();
+                        state.prefs.split = SplitPrefs::Custom { cidrs };
+                        match prefs::save_prefs(&state.prefs) {
+                            Ok(()) => {
+                                if active {
+                                    state.set_info("Reconnect to apply split settings");
+                                }
+                            }
+                            Err(e) => {
+                                state.set_error(format!("could not save preferences: {e}"))
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let mut state = self.ivars().state.borrow_mut();
+                        state.set_error(e);
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(installHelperAction:))]
+        fn install_helper_action(&self, _sender: Option<&AnyObject>) {
+            self.run(|| {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.install_running {
+                        state.set_info("Installing helper is already in progress");
+                        return;
+                    }
+                    state.install_running = true;
+                    state.pending_connect_after_install = false;
+                    state.set_info_sticky("Installing helper... (enter your Mac password)");
+                }
+                let Some(tx) = self.ivars().tx.borrow().clone() else {
+                    return;
+                };
+                std::thread::spawn(move || {
+                    let result = run_admin_install();
+                    let _ = tx.send(Event::InstallDone(result));
+                });
+            });
+        }
+
+        #[unsafe(method(quitAction:))]
+        fn quit_action(&self, _sender: Option<&AnyObject>) {
+            let active = {
+                let state = self.ivars().state.borrow();
+                is_tunnel_active(&state)
+            };
+            if active {
+                let _ = helper::disconnect();
+            }
+            self.ivars().stop.store(true, Ordering::Relaxed);
+            NSApplication::sharedApplication(self.mtm()).terminate(None);
+        }
+
+        #[unsafe(method(timerTick:))]
+        fn timer_tick(&self, _sender: Option<&AnyObject>) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.drain_events();
+                self.refresh_ui();
+            }));
+        }
+    }
+);
+
+impl Controller {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars::default());
+        // SAFETY: NSObject::init.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn run(&self, f: impl FnOnce()) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        self.refresh_ui();
+    }
+
+    fn start_connect(&self) {
+        let (name, split) = {
+            let mut state = self.ivars().state.borrow_mut();
+            let Some(name) = state.prefs.selected.clone() else {
+                state.set_info(MSG_NO_PROFILE);
+                return;
+            };
+            state.clear_notice();
+            state.connect_pending = true;
+            (name, state.prefs.split.clone())
+        };
+        let Some(tx) = self.ivars().tx.borrow().clone() else {
+            let mut state = self.ivars().state.borrow_mut();
+            state.connect_pending = false;
+            state.set_error("internal error: worker channel unavailable");
+            return;
+        };
+        std::thread::spawn(move || {
+            let result = connect_worker(&name, &split);
+            let _ = tx.send(Event::ConnectDone(result));
+        });
+    }
+
+    fn start_disconnect(&self) {
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            state.clear_notice();
+        }
+        let Some(tx) = self.ivars().tx.borrow().clone() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let result = helper::disconnect();
+            let _ = tx.send(Event::DisconnectDone(result));
+        });
+    }
+
+    fn drain_events(&self) {
+        loop {
+            let event = {
+                let rx = self.ivars().rx.borrow();
+                match rx.as_ref().and_then(|r| r.try_recv().ok()) {
+                    Some(e) => e,
+                    None => break,
+                }
+            };
+            let mut state = self.ivars().state.borrow_mut();
+            match event {
+                Event::Poll(Ok(status)) => {
+                    state.helper = HelperConn::Ok(status);
+                }
+                Event::Poll(Err(HelperError::Unavailable)) => {
+                    state.helper = HelperConn::Unavailable;
+                }
+                Event::Poll(Err(HelperError::Other(msg))) => {
+                    state.helper = HelperConn::Error(sanitize_message(&msg));
+                }
+                Event::ConnectDone(Ok(())) => {
+                    state.connect_pending = false;
+                    state.clear_notice();
+                    state.helper = HelperConn::Ok(HelperStatus {
+                        state: "connected".to_string(),
+                        rx_bytes: 0,
+                        tx_bytes: 0,
+                        handshake_age_s: -1,
+                    });
+                }
+                Event::ConnectDone(Err(HelperError::Unavailable)) => {
+                    state.connect_pending = false;
+                    state.helper = HelperConn::Unavailable;
+                    if !state.install_running {
+                        // First Connect on a fresh Mac: offer the one-time
+                        // admin install right away, then connect automatically.
+                        state.install_running = true;
+                        state.pending_connect_after_install = true;
+                        state.connect_pending = true;
+                        state.set_info_sticky(
+                            "Helper not installed - installing... (enter your Mac password)",
+                        );
+                        if let Some(tx) = self.ivars().tx.borrow().clone() {
+                            std::thread::spawn(move || {
+                                let result = run_admin_install();
+                                let _ = tx.send(Event::InstallDone(result));
+                            });
+                        }
+                    }
+                }
+                Event::ConnectDone(Err(HelperError::Other(msg))) => {
+                    state.connect_pending = false;
+                    state.set_error(msg);
+                }
+                Event::DisconnectDone(Ok(())) => {
+                    state.connect_pending = false;
+                    state.clear_notice();
+                    state.helper = HelperConn::Ok(HelperStatus::disconnected());
+                }
+                Event::DisconnectDone(Err(HelperError::Unavailable)) => {
+                    state.connect_pending = false;
+                    state.helper = HelperConn::Unavailable;
+                }
+                Event::DisconnectDone(Err(HelperError::Other(msg))) => {
+                    state.connect_pending = false;
+                    state.set_error(msg);
+                }
+                Event::InstallDone(Ok(())) => {
+                    state.install_running = false;
+                    let pending = std::mem::take(&mut state.pending_connect_after_install);
+                    if let Some(tx) = self.ivars().tx.borrow().clone() {
+                        if pending {
+                            let selected = state.prefs.selected.clone();
+                            let split = state.prefs.split.clone();
+                            if let Some(name) = selected {
+                                state.clear_notice();
+                                state.set_info_sticky("Starting helper...");
+                                std::thread::spawn(move || {
+                                    // Wait briefly for launchd to create the socket,
+                                    // then run the original Connect request.
+                                    let mut ready = false;
+                                    for _ in 0..50 {
+                                        if helper::ping().is_ok() {
+                                            ready = true;
+                                            break;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(100));
+                                    }
+                                    if !ready {
+                                        let _ = tx.send(Event::ConnectDone(Err(
+                                            HelperError::Other(
+                                                "Helper installed but not responding - check /var/log/amneziars-helper.log".to_string(),
+                                            ),
+                                        )));
+                                        return;
+                                    }
+                                    let result = connect_worker(&name, &split);
+                                    let _ = tx.send(Event::ConnectDone(result));
+                                });
+                            } else {
+                                state.connect_pending = false;
+                                state.set_info("Helper installed");
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(Event::Poll(probe_status()));
+                                });
+                            }
+                        } else {
+                            state.set_info("Helper installed");
+                            std::thread::spawn(move || {
+                                let _ = tx.send(Event::Poll(probe_status()));
+                            });
+                        }
+                    }
+                }
+                Event::InstallDone(Err(msg)) => {
+                    state.install_running = false;
+                    state.connect_pending = false;
+                    state.pending_connect_after_install = false;
+                    state.helper = HelperConn::Unavailable;
+                    state.set_error(msg);
+                }
+            }
+        }
+    }
+
+    fn rebuild_profiles_menu(&self) {
+        let Some(menu) = self.ivars().profiles_menu.borrow().clone() else {
+            return;
+        };
+        let mtm = self.mtm();
+        let profiles = self.ivars().state.borrow().prefs.profiles.clone();
+        let any_controller: &AnyObject = self;
+
+        menu.removeAllItems();
+        let mut items = Vec::with_capacity(profiles.len());
+        for (idx, name) in profiles.iter().enumerate() {
+            let item = make_item(mtm, name, Some(sel!(profileAction:)));
+            item.setTag(idx as isize);
+            unsafe {
+                item.setTarget(Some(any_controller));
+            }
+            menu.addItem(&item);
+            items.push(item);
+        }
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let remove_item = make_item(
+            mtm,
+            "Remove Current Profile",
+            Some(sel!(removeProfileAction:)),
+        );
+        unsafe {
+            remove_item.setTarget(Some(any_controller));
+        }
+        menu.addItem(&remove_item);
+
+        self.ivars().profile_items.replace(items);
+        self.ivars().remove_profile_item.replace(Some(remove_item));
+    }
+
+    fn refresh_ui(&self) {
+        let (icon, line, toggle_title, full_on, custom_on, selected_idx, can_remove) = {
+            let mut state = self.ivars().state.borrow_mut();
+            state.prune_notice();
+            let icon = icon_for(&state);
+            let line = status_line(&state);
+            let toggle_title = if is_tunnel_active(&state) {
+                "Disconnect"
+            } else {
+                "Connect"
+            };
+            let (full_on, custom_on) = match &state.prefs.split {
+                SplitPrefs::Full => (true, false),
+                SplitPrefs::Custom { .. } => (false, true),
+            };
+            let selected_idx = state
+                .prefs
+                .selected
+                .as_ref()
+                .and_then(|sel| state.prefs.profiles.iter().position(|p| p == sel));
+            (
+                icon,
+                line,
+                toggle_title,
+                full_on,
+                custom_on,
+                selected_idx,
+                state.prefs.selected.is_some(),
+            )
+        };
+
+        let ivars = self.ivars();
+        if let Some(bar) = ivars.bar_item.borrow().as_ref() {
+            if let Some(button) = bar.button(self.mtm()) {
+                button.setTitle(&NSString::from_str(icon));
+            }
+        }
+        if let Some(item) = ivars.status_item.borrow().as_ref() {
+            item.setTitle(&NSString::from_str(&line));
+        }
+        if let Some(item) = ivars.toggle_item.borrow().as_ref() {
+            item.setTitle(&NSString::from_str(toggle_title));
+        }
+        if let Some(item) = ivars.split_full.borrow().as_ref() {
+            item.setState(if full_on { 1 } else { 0 });
+        }
+        if let Some(item) = ivars.split_custom.borrow().as_ref() {
+            item.setState(if custom_on { 1 } else { 0 });
+        }
+        if let Some(item) = ivars.remove_profile_item.borrow().as_ref() {
+            item.setEnabled(can_remove);
+        }
+        let profile_items = ivars.profile_items.borrow();
+        for (idx, item) in profile_items.iter().enumerate() {
+            item.setState(if Some(idx) == selected_idx { 1 } else { 0 });
+        }
+    }
+}
+
+fn make_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>) -> RetainedItem {
+    // SAFETY: standard NSMenuItem allocation/init.
+    unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            action,
+            ns_string!(""),
+        )
+    }
+}
+
+fn probe_status() -> Result<HelperStatus, HelperError> {
+    helper::ping()?;
+    helper::status()
+}
+
+fn sanitize_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_message(input: &str) -> String {
+    let clean = sanitize_text(input);
+    if clean.is_empty() {
+        "unknown error".to_string()
+    } else {
+        clean
+    }
+}
+
+fn is_tunnel_active(state: &State) -> bool {
+    if state.connect_pending {
+        return true;
+    }
+    matches!(
+        &state.helper,
+        HelperConn::Ok(status) if status.state == "connected" || status.state == "connecting"
+    )
+}
+
+fn split_label(split: &SplitPrefs) -> String {
+    match split {
+        SplitPrefs::Full => "full tunnel".to_string(),
+        SplitPrefs::Custom { cidrs } => format!("my addresses only ({})", cidrs.len()),
+    }
+}
+
+fn status_line(state: &State) -> String {
+    if let Some(notice) = &state.notice {
+        return notice.text.clone();
+    }
+    let selected = state.prefs.selected.as_ref();
+    match &state.helper {
+        HelperConn::Unknown => match selected {
+            None => MSG_NO_PROFILE.to_string(),
+            Some(_) => "Checking helper...".to_string(),
+        },
+        HelperConn::Unavailable => match selected {
+            None => MSG_NO_PROFILE.to_string(),
+            Some(_) => ERR_NOT_INSTALLED.to_string(),
+        },
+        HelperConn::Error(msg) => match selected {
+            None => MSG_NO_PROFILE.to_string(),
+            Some(_) => format!("Error: {}", sanitize_message(msg)),
+        },
+        HelperConn::Ok(status) => {
+            let Some(name) = selected else {
+                return MSG_NO_PROFILE.to_string();
+            };
+            let split = split_label(&state.prefs.split);
+            if status.state == "connected" && status.handshake_age_s >= 0 {
+                format!(
+                    "Connected: {} | in {} | out {} | {}",
+                    name,
+                    human(status.rx_bytes),
+                    human(status.tx_bytes),
+                    split
+                )
+            } else if state.connect_pending
+                || status.state == "connecting"
+                || (status.state == "connected" && status.handshake_age_s < 0)
+            {
+                format!("Connecting to {}...", name)
+            } else {
+                format!("Profile: {} - ready | {}", name, split)
+            }
+        }
+    }
+}
+
+fn icon_for(state: &State) -> &'static str {
+    if let (HelperConn::Ok(status), Some(_)) = (&state.helper, &state.prefs.selected) {
+        if status.state == "connected" && status.handshake_age_s >= 0 {
+            return "● AWG";
+        }
+        if state.connect_pending
+            || status.state == "connecting"
+            || (status.state == "connected" && status.handshake_age_s < 0)
+        {
+            return "◐ AWG";
+        }
+        return "○ AWG";
+    }
+    if state.connect_pending {
+        "◐ AWG"
+    } else {
+        "○ AWG"
+    }
+}
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut idx = 0;
+    while value >= 1024.0 && idx < UNITS.len() - 1 {
+        value /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[idx])
+    }
+}
+
+fn sanitize_profile_name(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    let trimmed = clean.trim().to_string();
+    if trimmed.is_empty() {
+        "config".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn file_stem_name(path: &Path) -> String {
+    let raw = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    sanitize_profile_name(&raw)
+}
+
+fn read_config_file(path: &Path) -> Result<(String, String), String> {
+    let meta = fs::metadata(path).map_err(|_| "could not read file".to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > utun_proto::config::MAX_CONFIG_BYTES as u64 {
+        return Err("configuration exceeds maximum size".to_string());
+    }
+    let data = fs::read(path).map_err(|_| "could not read file".to_string())?;
+    if data.len() > utun_proto::config::MAX_CONFIG_BYTES {
+        return Err("configuration exceeds maximum size".to_string());
+    }
+    let text = String::from_utf8(data).map_err(|_| "file is not valid UTF-8".to_string())?;
+    Ok((file_stem_name(path), text))
+}
+
+fn read_split_file(path: &Path) -> Result<Vec<String>, String> {
+    let meta = fs::metadata(path).map_err(|_| "could not read file".to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > 1024 * 1024 {
+        return Err("address list is too large".to_string());
+    }
+    let text = fs::read_to_string(path).map_err(|_| "could not read file".to_string())?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cidr = prefs::normalize_cidr(trimmed)
+            .map_err(|e| format!("bad line {}: {}", idx + 1, e))?;
+        if seen.insert(cidr.clone()) {
+            out.push(cidr);
+        }
+    }
+    if out.is_empty() {
+        return Err("list is empty".to_string());
+    }
+    Ok(out)
+}
+
+fn do_import(state: &mut State) -> bool {
+    if is_tunnel_active(state) {
+        state.set_info("Disconnect first to import a profile");
+        return false;
+    }
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("Amnezia config (.conf)", &["conf"])
+        .set_title("Choose an Amnezia Premium .conf file")
+        .pick_file()
+    else {
+        return false;
+    };
+    let (name, mut text) = match read_config_file(&path) {
+        Ok(value) => value,
+        Err(e) => {
+            state.set_error(e);
+            return false;
+        }
+    };
+    if let Err(e) = utun_proto::config::validate_conf_named(&text, Some(name.clone())) {
+        utun_proto::wipe_string(&mut text);
+        state.set_error(format!("invalid config: {e}"));
+        return false;
+    }
+    if is_tunnel_active(state) {
+        utun_proto::wipe_string(&mut text);
+        state.set_info("Disconnect first to import a profile");
+        return false;
+    }
+    if let Err(e) = keychain::save_profile(&name, text.as_bytes()) {
+        utun_proto::wipe_string(&mut text);
+        state.set_error(e);
+        return false;
+    }
+    utun_proto::wipe_string(&mut text);
+
+    state.clear_notice();
+    if !state.prefs.profiles.iter().any(|p| p == &name) {
+        state.prefs.profiles.push(name.clone());
+    }
+    state.prefs.selected = Some(name);
+    if let Err(e) = prefs::save_prefs(&state.prefs) {
+        state.set_error(format!("could not save preferences: {e}"));
+    }
+    true
+}
+
+fn do_remove_current(state: &mut State) -> bool {
+    let Some(name) = state.prefs.selected.clone() else {
+        state.set_info("No profile selected");
+        return false;
+    };
+    if is_tunnel_active(state) {
+        state.set_info("Disconnect first to remove profile");
+        return false;
+    }
+    if let Err(e) = keychain::delete_profile(&name) {
+        state.set_error(e);
+        return false;
+    }
+    state.prefs.profiles.retain(|p| p != &name);
+    state.prefs.selected = state.prefs.profiles.first().cloned();
+    state.clear_notice();
+    if let Err(e) = prefs::save_prefs(&state.prefs) {
+        state.set_error(format!("could not save preferences: {e}"));
+    }
+    true
+}
+
+fn connect_worker(name: &str, split: &SplitPrefs) -> Result<(), HelperError> {
+    let bytes = match keychain::load_profile(name) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Err(HelperError::Other(format!(
+                "profile '{name}' not found in Keychain"
+            )))
+        }
+        Err(e) => return Err(HelperError::Other(e)),
+    };
+    let mut text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            return Err(HelperError::Other(
+                "saved profile is not valid UTF-8".to_string(),
+            ))
+        }
+    };
+    if let Err(e) = utun_proto::config::validate_conf_named(&text, Some(name.to_string())) {
+        utun_proto::wipe_string(&mut text);
+        return Err(HelperError::Other(format!("invalid saved config: {e}")));
+    }
+    let mut b64 = STANDARD.encode(text.as_bytes());
+    utun_proto::wipe_string(&mut text);
+    let mut req = json!({ "op": "connect", "config_b64": &b64 });
+    utun_proto::wipe_string(&mut b64);
+    if let SplitPrefs::Custom { cidrs } = split {
+        if let Some(obj) = req.as_object_mut() {
+            obj.insert("allowed_ips".to_string(), json!(cidrs));
+            obj.insert("apply_dns".to_string(), json!(false));
+        }
+    }
+    let result = helper::request_slow(&req);
+    if let Some(Value::String(s)) = req.get_mut("config_b64") {
+        utun_proto::wipe_string(s);
+    }
+    let _value = result?;
+    Ok(())
+}
+
+fn repo_root_from_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let root = exe.ancestors().nth(4)?.to_path_buf();
+    if root.join("scripts").join("install-helper.sh").is_file() {
+        Some(root)
+    } else {
+        None
+    }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn applescript_literal(s: &str) -> Result<String, String> {
+    if s.chars().any(|c| c == '\n' || c == '\r' || c.is_control()) {
+        return Err("command contains control characters".to_string());
+    }
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("\"{escaped}\""))
+}
+
+fn osascript_install_script(root: &Path, uid: u32) -> Result<String, String> {
+    let script = root.join("scripts").join("install-helper.sh");
+    if !script.is_file() {
+        return Err("install script not found".to_string());
+    }
+    let helper = root
+        .join("utun-proto")
+        .join("target")
+        .join("release")
+        .join("utun-helper");
+    let helper_ready = helper.is_file()
+        && helper
+            .metadata()
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+    if !helper_ready {
+        return Err("helper binary not found (run ./app/make-app.sh first)".to_string());
+    }
+    let script_str = script
+        .to_str()
+        .ok_or_else(|| "install script path is not valid UTF-8".to_string())?;
+    let command = format!(
+        "/bin/bash {} --as-root --allowed-uid {}",
+        shell_single_quote(script_str),
+        uid
+    );
+    let literal = applescript_literal(&command)?;
+    Ok(format!(
+        "do shell script {} with administrator privileges",
+        literal
+    ))
+}
+
+fn run_admin_install() -> Result<(), String> {
+    let root = repo_root_from_exe()
+        .ok_or_else(|| "could not locate repository root".to_string())?;
+    let uid = unsafe { libc::getuid() };
+    if uid == 0 {
+        return Err("refusing to install helper from a root session".to_string());
+    }
+    let script = osascript_install_script(&root, uid)?;
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .map_err(|e| format!("could not run osascript: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr_raw = String::from_utf8_lossy(&output.stderr);
+        if stderr_raw.contains("-128") || stderr_raw.contains("User canceled") {
+            return Err("helper installation canceled - press Connect to try again".to_string());
+        }
+        let stderr = sanitize_text(&stderr_raw);
+        if !stderr.is_empty() {
+            Err(format!("helper installation failed: {stderr}"))
+        } else {
+            Err(format!(
+                "helper installation failed (osascript exited with {})",
+                output.status
+            ))
+        }
+    }
+}
+
+fn check_only(path: &Path) -> i32 {
+    match read_config_file(path) {
+        Ok((name, mut text)) => {
+            match utun_proto::config::validate_conf_named(&text, Some(name.clone())) {
+                Ok(valid) => {
+                    println!("Config is OK: profile '{}': {}", name, valid.summary());
+                    utun_proto::wipe_string(&mut text);
+                    0
+                }
+                Err(e) => {
+                    utun_proto::wipe_string(&mut text);
+                    println!("Error: {e}");
+                    1
+                }
+            }
+        }
+        Err(e) => {
+            println!("Error: {e}");
+            1
+        }
+    }
+}
+
+fn main() {
+    if let Some(path) = std::env::args().nth(1) {
+        std::process::exit(check_only(&PathBuf::from(path)));
+    }
+
+    let mtm = MainThreadMarker::new().expect("main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    let (initial_prefs, prefs_migrated) = prefs::load_prefs_with_status();
+    let helper_conn = match probe_status() {
+        Ok(status) => HelperConn::Ok(status),
+        Err(HelperError::Unavailable) => HelperConn::Unavailable,
+        Err(HelperError::Other(e)) => HelperConn::Error(sanitize_message(&e)),
+    };
+
+    let controller = Controller::new(mtm);
+    controller
+        .ivars()
+        .state
+        .replace(State {
+            prefs: initial_prefs,
+            helper: helper_conn,
+            connect_pending: false,
+            install_running: false,
+            pending_connect_after_install: false,
+            notice: None,
+        });
+    if prefs_migrated {
+        controller
+            .ivars()
+            .state
+            .borrow_mut()
+            .set_info_sticky(MSG_REIMPORT_ONCE);
+    }
+
+    let (tx, rx) = mpsc::channel::<Event>();
+    controller.ivars().tx.replace(Some(tx.clone()));
+    controller.ivars().rx.replace(Some(rx));
+
+    let any_controller: &AnyObject = &controller;
+
+    // --- Menu ---
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("AmneziaRust"));
+
+    let status_item = make_item(mtm, MSG_NO_PROFILE, None);
+    status_item.setEnabled(false);
+
+    let import_item = make_item(mtm, "Import .conf...", Some(sel!(importAction:)));
+    unsafe {
+        import_item.setTarget(Some(any_controller));
+    }
+
+    let profiles_menu =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Profiles"));
+    let profiles_item = make_item(mtm, "Profiles", None);
+    profiles_item.setSubmenu(Some(&profiles_menu));
+
+    let toggle_item = make_item(mtm, "Connect", Some(sel!(toggleAction:)));
+    unsafe {
+        toggle_item.setTarget(Some(any_controller));
+    }
+
+    let split_full = make_item(
+        mtm,
+        "Full tunnel (from config)",
+        Some(sel!(splitFullAction:)),
+    );
+    unsafe {
+        split_full.setTarget(Some(any_controller));
+    }
+    let split_custom = make_item(
+        mtm,
+        "Only my addresses (from file)...",
+        Some(sel!(splitCustomAction:)),
+    );
+    unsafe {
+        split_custom.setTarget(Some(any_controller));
+    }
+    let split_submenu =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Split tunneling"));
+    split_submenu.addItem(&split_full);
+    split_submenu.addItem(&split_custom);
+    let split_item = make_item(mtm, "Split tunneling", None);
+    split_item.setSubmenu(Some(&split_submenu));
+
+    let install_item = make_item(
+        mtm,
+        "Install Helper (admin)...",
+        Some(sel!(installHelperAction:)),
+    );
+    unsafe {
+        install_item.setTarget(Some(any_controller));
+    }
+    let quit_item = make_item(mtm, "Quit", Some(sel!(quitAction:)));
+    unsafe {
+        quit_item.setTarget(Some(any_controller));
+    }
+
+    menu.addItem(&status_item);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&import_item);
+    menu.addItem(&profiles_item);
+    menu.addItem(&toggle_item);
+    menu.addItem(&split_item);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    menu.addItem(&install_item);
+    menu.addItem(&quit_item);
+
+    // --- Status bar icon ---
+    let bar = NSStatusBar::systemStatusBar();
+    let bar_item = bar.statusItemWithLength(objc2_app_kit::NSVariableStatusItemLength);
+    bar_item.setMenu(Some(&menu));
+    bar_item.setVisible(true);
+    if let Some(button) = bar_item.button(mtm) {
+        button.setTitle(ns_string!("○ AWG"));
+    }
+
+    controller.ivars().bar_item.replace(Some(bar_item));
+    controller.ivars().status_item.replace(Some(status_item));
+    controller.ivars().toggle_item.replace(Some(toggle_item));
+    controller.ivars().profiles_menu.replace(Some(profiles_menu));
+    controller.ivars().split_full.replace(Some(split_full));
+    controller.ivars().split_custom.replace(Some(split_custom));
+
+    controller.rebuild_profiles_menu();
+    controller.refresh_ui();
+
+    // Background status poller (0.5 s); UI updates stay on the main thread.
+    let stop_flag = controller.ivars().stop.clone();
+    let poll_tx = tx;
+    std::thread::spawn(move || loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+        let result = helper::status();
+        if poll_tx.send(Event::Poll(result)).is_err() {
+            break;
+        }
+        for _ in 0..10 {
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let _timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            0.5,
+            any_controller,
+            sel!(timerTick:),
+            None,
+            true,
+        )
+    };
+
+    app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applescript_escaping_roundtrips_quotes_and_backslashes() {
+        let command = "/bin/bash '/Users/example/My Projects/a\"b\\c/install-helper.sh' --as-root --allowed-uid 501";
+        let literal = applescript_literal(command).unwrap();
+        assert_eq!(
+            literal,
+            "\"/bin/bash '/Users/example/My Projects/a\\\"b\\\\c/install-helper.sh' --as-root --allowed-uid 501\""
+        );
+        assert!(applescript_literal("line\nbreak").is_err());
+        assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn split_file_parser_normalizes_and_rejects_empty() {
+        let dir = std::env::temp_dir().join(format!("amnezia-app-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("split.txt");
+        fs::write(&path, "# comment\n192.0.2.7\n2001:db8::/32\n192.0.2.7\n").unwrap();
+        let list = read_split_file(&path).unwrap();
+        assert_eq!(list, vec!["192.0.2.7/32", "2001:db8::/32"]);
+        fs::write(&path, "# only comments\n\n").unwrap();
+        assert!(read_split_file(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn human_formatting_and_status_lines() {
+        assert_eq!(human(0), "0 B");
+        assert_eq!(human(2048), "2.0 KB");
+        let mut state = State::default();
+        state.prefs.profiles = vec!["p1".into()];
+        state.prefs.selected = Some("p1".into());
+        state.helper = HelperConn::Unavailable;
+        assert_eq!(status_line(&state), ERR_NOT_INSTALLED);
+        assert_eq!(icon_for(&state), "○ AWG");
+        state.helper = HelperConn::Ok(HelperStatus::disconnected());
+        assert_eq!(status_line(&state), "Profile: p1 - ready | full tunnel");
+        state.helper = HelperConn::Ok(HelperStatus {
+            state: "connected".into(),
+            rx_bytes: 1024,
+            tx_bytes: 2048,
+            handshake_age_s: -1,
+        });
+        assert_eq!(status_line(&state), "Connecting to p1...");
+        assert_eq!(icon_for(&state), "◐ AWG");
+        state.helper = HelperConn::Ok(HelperStatus {
+            state: "connected".into(),
+            rx_bytes: 1024,
+            tx_bytes: 2048,
+            handshake_age_s: 3,
+        });
+        assert_eq!(
+            status_line(&state),
+            "Connected: p1 | in 1.0 KB | out 2.0 KB | full tunnel"
+        );
+        assert_eq!(icon_for(&state), "● AWG");
+    }
+
+    #[test]
+    fn reimport_notice_is_shown_until_cleared() {
+        let mut state = State::default();
+        state.set_info_sticky(MSG_REIMPORT_ONCE);
+        assert_eq!(status_line(&state), MSG_REIMPORT_ONCE);
+        state.clear_notice();
+        assert_eq!(status_line(&state), MSG_NO_PROFILE);
+    }
+}

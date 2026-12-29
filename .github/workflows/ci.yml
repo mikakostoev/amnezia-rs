@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: rustc --version && cargo --version && uname -a
+      - name: Engine tests (vendored)
+        run: cargo test --manifest-path vendor/amneziawg-rs/Cargo.toml --lib --no-default-features --features amnezia
+      - name: Helper and library tests
+        run: cargo test --manifest-path utun-proto/Cargo.toml
+      - name: App tests
+        run: cargo test --manifest-path app/Cargo.toml
+      - name: Build app bundle (ad-hoc in CI)
+        env:
+          AMNEZIARS_SIGN_ADHOC: "1"
+        run: ./app/make-app.sh
+      - name: Shell syntax
+        run: bash -n scripts/*.sh app/make-app.sh
+      - name: Secret-logging scan
+        run: bash scripts/check_no_secrets.sh
+      - name: Plist lint
+        run: plutil -lint helper/launchd/dev.amneziars.helper.plist

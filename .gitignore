@@ -1,0 +1,23 @@
+# Build artifacts
+**/target/
+/AmneziaRust.app/
+*.o
+*.dSYM/
+
+# Never commit VPN profiles, keys or local logs
+*.conf
+*.key
+*.pem
+*.log
+.env
+scripts/.vpn-baseline
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editors
+.idea/
+.vscode/
+*.swp
