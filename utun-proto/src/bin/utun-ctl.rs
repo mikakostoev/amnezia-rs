@@ -94,7 +94,15 @@ fn main() {
         }
     };
 
-    match ipc::send_request(std::path::Path::new(&socket_path), &request) {
+    let mut request = request;
+    let send_result = ipc::send_request(std::path::Path::new(&socket_path), &request);
+    // Wipe the base64 config copy held in the request Value.
+    if let Some(obj) = request.as_object_mut() {
+        if let Some(serde_json::Value::String(mut b64)) = obj.remove("config_b64") {
+            wipe_string(&mut b64);
+        }
+    }
+    match send_result {
         Ok(resp) => {
             println!("{}", resp);
             let ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);

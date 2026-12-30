@@ -127,15 +127,18 @@ pub fn read_line_limited<R: BufRead>(reader: &mut R, max: usize) -> io::Result<O
 pub fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(value)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("json encode: {e}")))?;
-    if bytes.len() > MAX_LINE_BYTES {
-        return Err(io::Error::new(
+    let result = if bytes.len() > MAX_LINE_BYTES {
+        Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "IPC response exceeds maximum size",
-        ));
-    }
-    bytes.push(b'\n');
-    writer.write_all(&bytes)?;
-    writer.flush()
+        ))
+    } else {
+        bytes.push(b'\n');
+        writer.write_all(&bytes).and_then(|_| writer.flush())
+    };
+    // The serialized line can carry secret payloads (connect config_b64).
+    crate::wipe_bytes(&mut bytes);
+    result
 }
 
 pub fn read_json_line<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
@@ -166,6 +169,16 @@ pub fn error(message: impl AsRef<str>) -> Value {
         .take(256)
         .collect();
     json!({"ok": false, "error": clean})
+}
+
+/// Error response with a stable machine-readable code so clients do not
+/// have to match human-readable message text.
+pub fn error_code(message: impl AsRef<str>, code: &str) -> Value {
+    let mut value = error(message);
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("code".to_string(), json!(code));
+    }
+    value
 }
 
 pub fn request_ping() -> Value {

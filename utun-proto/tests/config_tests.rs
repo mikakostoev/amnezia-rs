@@ -463,3 +463,39 @@ fn allowed_ips_override_accepts_ipv6_full_tunnel() {
     assert!(peers[0].allowed_ips[1].address.is_ipv4());
     assert_eq!(valid.summary().allowed_ip_count, 2);
 }
+
+#[test]
+fn second_peer_is_rejected_before_vendor_parse_even_with_hostname_endpoint() {
+    // First peer carries a hostname endpoint, second peer an IP endpoint:
+    // the scan must reject the second [Peer] immediately, before the vendor
+    // parser could perform its own unbounded DNS resolution.
+    let conf = format!(
+        "{}\n[Peer]\nPublicKey = {}==\nAllowedIPs = 192.0.2.0/24\n",
+        synthetic_conf().replace(
+            "Endpoint = 192.0.2.10:51820",
+            "Endpoint = slow-host.invalid:51820"
+        ),
+        "A".repeat(43)
+    );
+    let err = validate_conf(&conf).expect_err("second peer rejected");
+    assert_eq!(err.kind, ConfigErrorKind::PeerCount);
+}
+
+#[test]
+fn validated_config_drop_wipes_keys_and_into_parts_moves_them() {
+    let conf = synthetic_conf();
+    {
+        let valid = validate_conf(&conf).expect("valid config");
+        assert_eq!(valid.peers().len(), 1);
+        // Dropping without into_parts wipes automatically (no panic, no leak
+        // observable here, but exercises the Drop path).
+    }
+    let valid = validate_conf(&conf).expect("valid config");
+    let (iface, peers) = valid.into_parts();
+    assert!(!iface.private_key.is_empty());
+    assert_eq!(peers.len(), 1);
+    // into_parts must not wipe the moved-out values.
+    let mut iface = iface;
+    let mut peers = peers;
+    utun_proto::config::wipe_config_secrets(&mut iface, &mut peers);
+}

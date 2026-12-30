@@ -156,6 +156,145 @@ pub fn validate_journal_route(route: &JournalRoute) -> Result<(), String> {
     Ok(())
 }
 
+/// Strictly parse legacy v1 route-delete argv into a structured
+/// `PlannedRoute`. Only the exact grammar produced by
+/// `netcfg::route_delete_argv` is accepted; replay then derives argv from
+/// the typed fields instead of executing stored arguments.
+pub fn parse_legacy_del_args(del_args: &[String], ifname: &str) -> Result<PlannedRoute, String> {
+    for arg in del_args {
+        if arg.is_empty()
+            || arg.len() > 128
+            || arg
+                .chars()
+                .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+        {
+            return Err("invalid journal route argument".to_string());
+        }
+    }
+    if del_args.len() < 2 || del_args[0] != "-n" || del_args[1] != "delete" {
+        return Err("invalid journal route argv".to_string());
+    }
+    let mut i = 2;
+    let mut inet6 = false;
+    if del_args.get(i).map(String::as_str) == Some("-inet6") {
+        inet6 = true;
+        i += 1;
+    }
+    match del_args.get(i).map(String::as_str) {
+        Some("-host") => {
+            i += 1;
+            let dest_text = del_args
+                .get(i)
+                .ok_or_else(|| "invalid journal route argv".to_string())?;
+            i += 1;
+            let destination: IpAddr = dest_text
+                .parse()
+                .map_err(|_| "invalid journal route destination".to_string())?;
+            if inet6 != destination.is_ipv6() {
+                return Err("journal route family flag mismatch".to_string());
+            }
+            let gateway;
+            let gateway_scope;
+            let interface;
+            match del_args.get(i).map(String::as_str) {
+                Some("-gateway") => {
+                    i += 1;
+                    let gw_text = del_args
+                        .get(i)
+                        .ok_or_else(|| "invalid journal route argv".to_string())?;
+                    i += 1;
+                    let (gw_part, scope_part) = match gw_text.split_once('%') {
+                        Some((gw, scope)) => (gw, Some(scope.to_string())),
+                        None => (gw_text.as_str(), None),
+                    };
+                    gateway = Some(
+                        gw_part
+                            .parse::<IpAddr>()
+                            .map_err(|_| "invalid journal route gateway".to_string())?,
+                    );
+                    gateway_scope = scope_part;
+                    if gateway_scope.is_some() && gateway.map(|g| g.is_ipv6()) != Some(true) {
+                        return Err("journal route gateway scope mismatch".to_string());
+                    }
+                    // v1 host-gateway argv did not record the system
+                    // interface; reuse the journal's validated utun name.
+                    interface = ifname.to_string();
+                }
+                Some("-interface") => {
+                    i += 1;
+                    interface = del_args
+                        .get(i)
+                        .ok_or_else(|| "invalid journal route argv".to_string())?
+                        .clone();
+                    i += 1;
+                    gateway = None;
+                    gateway_scope = None;
+                }
+                _ => return Err("invalid journal route argv".to_string()),
+            }
+            if i != del_args.len() {
+                return Err("invalid journal route argv".to_string());
+            }
+            if gateway.is_none() && interface.is_empty() {
+                return Err("invalid journal route argv".to_string());
+            }
+            let prefix = if destination.is_ipv4() { 32 } else { 128 };
+            let route = PlannedRoute {
+                destination,
+                prefix,
+                gateway,
+                gateway_scope,
+                interface,
+                host: true,
+            };
+            validate_journal_route(&JournalRoute::from(&route))?;
+            Ok(route)
+        }
+        Some("-net") => {
+            i += 1;
+            let cidr_text = del_args
+                .get(i)
+                .ok_or_else(|| "invalid journal route argv".to_string())?;
+            i += 1;
+            let (addr_text, prefix_text) = cidr_text
+                .split_once('/')
+                .ok_or_else(|| "invalid journal route destination".to_string())?;
+            let destination: IpAddr = addr_text
+                .parse()
+                .map_err(|_| "invalid journal route destination".to_string())?;
+            let prefix: u8 = prefix_text
+                .parse()
+                .map_err(|_| "invalid journal route prefix".to_string())?;
+            if inet6 != destination.is_ipv6() {
+                return Err("journal route family flag mismatch".to_string());
+            }
+            if del_args.get(i).map(String::as_str) != Some("-interface") {
+                return Err("invalid journal route argv".to_string());
+            }
+            i += 1;
+            let interface = del_args
+                .get(i)
+                .ok_or_else(|| "invalid journal route argv".to_string())?
+                .clone();
+            i += 1;
+            if i != del_args.len() {
+                return Err("invalid journal route argv".to_string());
+            }
+            let route = PlannedRoute {
+                destination,
+                prefix,
+                gateway: None,
+                gateway_scope: None,
+                interface,
+                host: false,
+            };
+            validate_journal_route(&JournalRoute::from(&route))?;
+            Ok(route)
+        }
+        _ => Err("invalid journal route argv".to_string()),
+    }
+}
+
 /// Checks version (v1 legacy argv or v2 structured routes), utun ifname,
 /// route shape, and DNS service name. Original DNS servers are typed as
 /// `IpAddr` by serde.
@@ -170,19 +309,7 @@ pub fn validate_journal_state(state: &JournalState) -> Result<(), String> {
             return Err("legacy journal must not carry structured routes".to_string());
         }
         for del_args in &state.route_del_args {
-            if del_args.len() < 2 || del_args[0] != "-n" || del_args[1] != "delete" {
-                return Err("invalid journal route argv".to_string());
-            }
-            for arg in del_args {
-                if arg.is_empty()
-                    || arg.len() > 128
-                    || arg
-                        .chars()
-                        .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
-                {
-                    return Err("invalid journal route argument".to_string());
-                }
-            }
+            parse_legacy_del_args(del_args, &state.ifname)?;
         }
     } else {
         if !state.route_del_args.is_empty() {
@@ -266,6 +393,7 @@ pub fn write_journal_at(dir: &Path, state: &JournalState) -> io::Result<()> {
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
         fs::rename(&tmp_path, &final_path)?;
         fs::set_permissions(&final_path, fs::Permissions::from_mode(0o600))?;
+        sync_dir(dir)?;
         Ok(())
     })();
 
@@ -313,10 +441,15 @@ pub fn read_journal_at(dir: &Path) -> io::Result<Option<JournalState>> {
     Ok(Some(state))
 }
 
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    let file = fs::File::open(dir)?;
+    file.sync_all()
+}
+
 pub fn remove_journal_at(dir: &Path) -> io::Result<()> {
     let path = dir.join(JOURNAL_FILE_NAME);
     match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
+        Ok(()) => sync_dir(dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
@@ -348,7 +481,15 @@ where
     let mut errors = Vec::new();
     if state.version == JOURNAL_VERSION_LEGACY_V1 {
         for del_args in state.route_del_args.iter().rev() {
-            if let Err(e) = run_fixed(ROUTE_PROGRAM, del_args) {
+            let planned = match parse_legacy_del_args(del_args, &state.ifname) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(format!("journal state rejected: {e}"));
+                    continue;
+                }
+            };
+            let args = netcfg::route_delete_argv(&planned);
+            if let Err(e) = run_fixed(ROUTE_PROGRAM, &args) {
                 errors.push(format!("route cleanup failed: {e}"));
             }
         }
@@ -387,11 +528,14 @@ pub fn replay_journal(state: &JournalState) -> Vec<String> {
     }
     let mut errors = Vec::new();
     if state.version == JOURNAL_VERSION_LEGACY_V1 {
-        for del_args in state.route_del_args.iter().rev() {
-            if let Err(e) = netcfg::run_fixed(ROUTE_PROGRAM, del_args) {
-                errors.push(format!("route cleanup failed: {e}"));
+        let mut planned: Vec<PlannedRoute> = Vec::new();
+        for del_args in &state.route_del_args {
+            match parse_legacy_del_args(del_args, &state.ifname) {
+                Ok(route) => planned.push(route),
+                Err(e) => errors.push(format!("journal state rejected: {e}")),
             }
         }
+        errors.extend(netcfg::delete_routes_or_fallback(&planned));
     } else {
         let planned: Vec<PlannedRoute> = state.routes.iter().map(PlannedRoute::from).collect();
         errors.extend(netcfg::delete_routes_or_fallback(&planned));
@@ -420,7 +564,9 @@ where
         None => return Ok(RecoveryOutcome::default()),
     };
     let errors = replay_journal_with(&state, run_fixed);
-    remove_journal_at(dir)?;
+    if errors.is_empty() {
+        remove_journal_at(dir)?;
+    }
     Ok(recovery_outcome(&errors))
 }
 
@@ -441,7 +587,9 @@ pub fn recover_at_startup_at(dir: &Path) -> io::Result<RecoveryOutcome> {
         None => return Ok(RecoveryOutcome::default()),
     };
     let errors = replay_journal(&state);
-    remove_journal_at(dir)?;
+    if errors.is_empty() {
+        remove_journal_at(dir)?;
+    }
     Ok(recovery_outcome(&errors))
 }
 

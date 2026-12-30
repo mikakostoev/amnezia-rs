@@ -637,6 +637,13 @@ pub fn route_delete_argv(route: &PlannedRoute) -> Vec<String> {
     route_argv(route, false)
 }
 
+/// A delete failure for a route that was never installed is benign during
+/// crash recovery (the journal covers routes that might not have landed).
+fn is_benign_route_delete_error(err: &io::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("not in table") || msg.contains("No such process") || msg.contains("not found")
+}
+
 /// Delete routes in reverse order: native PF_ROUTE first, fixed-argv
 /// `/sbin/route` fallback per route. Returns one
 /// `route cleanup failed: ...` message per route both paths failed on.
@@ -645,7 +652,11 @@ pub fn delete_routes_or_fallback(routes: &[PlannedRoute]) -> Vec<String> {
     let mut sock = crate::routesock::RouteSocket::open().ok();
     for route in routes.iter().rev() {
         let native_ok = match sock.as_mut() {
-            Some(s) => s.delete_route(route).is_ok(),
+            Some(s) => match s.delete_route(route) {
+                Ok(()) => true,
+                Err(e) if is_benign_route_delete_error(&e) => continue,
+                Err(_) => false,
+            },
             None => false,
         };
         if native_ok {
@@ -653,6 +664,9 @@ pub fn delete_routes_or_fallback(routes: &[PlannedRoute]) -> Vec<String> {
         }
         let args = route_delete_argv(route);
         if let Err(e) = run_fixed("/sbin/route", &args) {
+            if is_benign_route_delete_error(&e) {
+                continue;
+            }
             errors.push(format!("route cleanup failed: {e}"));
         }
     }
@@ -840,10 +854,15 @@ fn get_dns_servers_networksetup(service: &str) -> io::Result<Vec<IpAddr>> {
     parse_dns_servers_output(&out)
 }
 
-/// DNS read: native DynamicStore first, networksetup fallback (H7).
-fn get_dns_servers(service: &str) -> io::Result<Vec<IpAddr>> {
+/// DNS read: native DynamicStore first (by known UUID when available, so no
+/// service re-enumeration), networksetup fallback (H7).
+fn get_dns_servers(service: &str, service_uuid: Option<&str>) -> io::Result<Vec<IpAddr>> {
     validate_service_name(service)?;
-    match crate::dnsnative::get_dns_servers_native(service) {
+    let native = match service_uuid {
+        Some(uuid) => crate::dnsnative::get_dns_servers_native_uuid(uuid),
+        None => crate::dnsnative::get_dns_servers_native(service),
+    };
+    match native {
         Ok(servers) => Ok(servers),
         Err(_) => get_dns_servers_networksetup(service),
     }
@@ -865,10 +884,20 @@ fn set_dns_servers_networksetup(service: &str, servers: &[IpAddr]) -> io::Result
 /// DNS write: native DynamicStore with read-back verification first,
 /// networksetup fallback on any native error (H7). Empty lists always
 /// take the networksetup `Empty` path (native module rejects them).
-fn set_dns_servers(service: &str, servers: &[IpAddr]) -> io::Result<()> {
+fn set_dns_servers(
+    service: &str,
+    service_uuid: Option<&str>,
+    servers: &[IpAddr],
+) -> io::Result<()> {
     validate_service_name(service)?;
-    if !servers.is_empty() && crate::dnsnative::set_dns_servers_native(service, servers).is_ok() {
-        return Ok(());
+    if !servers.is_empty() {
+        let native = match service_uuid {
+            Some(uuid) => crate::dnsnative::set_dns_servers_native_uuid(uuid, servers),
+            None => crate::dnsnative::set_dns_servers_native(service, servers),
+        };
+        if native.is_ok() {
+            return Ok(());
+        }
     }
     set_dns_servers_networksetup(service, servers)
 }
@@ -877,11 +906,12 @@ fn set_dns_servers(service: &str, servers: &[IpAddr]) -> io::Result<()> {
 /// dispatch above; empty originals clear explicit servers via
 /// networksetup.
 pub fn restore_dns_servers(service: &str, servers: &[IpAddr]) -> io::Result<()> {
-    set_dns_servers(service, servers)
+    set_dns_servers(service, None, servers)
 }
 
 pub struct DnsGuard {
     service: String,
+    service_uuid: Option<String>,
     original: Vec<IpAddr>,
     applied: bool,
 }
@@ -894,10 +924,17 @@ impl DnsGuard {
         if servers.is_empty() {
             return Ok(None);
         }
-        let service = default_service_for_interface(device)?;
-        let original = get_dns_servers(&service)?;
+        let (service, service_uuid) = match crate::dnsnative::service_for_device(device) {
+            Ok(info) => {
+                validate_service_name(&info.name)?;
+                (info.name, Some(info.uuid))
+            }
+            Err(_) => (default_service_for_interface(device)?, None),
+        };
+        let original = get_dns_servers(&service, service_uuid.as_deref())?;
         Ok(Some(DnsCleanupPlan {
             service,
+            service_uuid,
             original_servers: original,
             desired_servers: servers.to_vec(),
         }))
@@ -908,7 +945,7 @@ impl DnsGuard {
             return Vec::new();
         }
         self.applied = false;
-        match set_dns_servers(&self.service, &self.original) {
+        match set_dns_servers(&self.service, self.service_uuid.as_deref(), &self.original) {
             Ok(()) => Vec::new(),
             Err(e) => vec![format!("DNS restore failed: {e}")],
         }
@@ -953,6 +990,7 @@ pub struct PlannedRoute {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsCleanupPlan {
     pub service: String,
+    pub service_uuid: Option<String>,
     pub original_servers: Vec<IpAddr>,
     pub desired_servers: Vec<IpAddr>,
 }
@@ -1075,6 +1113,24 @@ impl Drop for NetCleanup {
     }
 }
 
+/// Failure from `configure_with_journal` including whether the automatic
+/// rollback completed cleanly. Callers may remove the recovery journal only
+/// when `rollback_errors` is empty.
+#[derive(Debug)]
+pub struct ConfigureError {
+    pub error: io::Error,
+    pub rollback_errors: Vec<String>,
+}
+
+impl From<io::Error> for ConfigureError {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            rollback_errors: Vec::new(),
+        }
+    }
+}
+
 /// Apply interface config, routes, and DNS. On error, rolls back routes/DNS
 /// already applied; the caller still owns the utun fd and should close it.
 pub fn configure(
@@ -1085,6 +1141,7 @@ pub fn configure(
     skip_dns: bool,
 ) -> io::Result<NetCleanup> {
     configure_with_journal(ifname, iface, peers, skip_routes, skip_dns, |_| Ok(()))
+        .map_err(|ce| ce.error)
 }
 
 /// Apply interface config, routes, and DNS with journal-before-apply (H1).
@@ -1111,7 +1168,7 @@ pub fn configure_with_journal<F>(
     skip_routes: bool,
     skip_dns: bool,
     mut before_apply: F,
-) -> io::Result<NetCleanup>
+) -> Result<NetCleanup, ConfigureError>
 where
     F: FnMut(&NetCleanupSnapshot) -> io::Result<()>,
 {
@@ -1123,16 +1180,12 @@ where
     // lookup uses the endpoint's address family (IPv4 vs IPv6).
     let endpoint: Option<SocketAddr> = if !skip_routes {
         let Some(peer) = peers.first() else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "no peer configured",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "no peer configured").into());
         };
         let Some(ep) = peer.endpoint else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "no peer endpoint configured",
-            ));
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "no peer endpoint configured").into(),
+            );
         };
         Some(ep)
     } else {
@@ -1168,7 +1221,8 @@ where
                         return Err(io::Error::new(
                             e.kind(),
                             format!("no default route found for DNS: {e}"),
-                        ));
+                        )
+                        .into());
                     }
                 },
             }
@@ -1223,22 +1277,35 @@ where
         let route_result = add_route_native_or_fallback(&mut route_sock, route);
         cleanup.route_exec_ms += route_started.elapsed().as_millis() as u64;
         if let Err(e) = route_result {
-            cleanup.cleanup();
-            return Err(e);
+            let rollback_errors = cleanup.cleanup();
+            return Err(ConfigureError {
+                error: e,
+                rollback_errors,
+            });
         }
         cleanup.routes.push(route.clone());
     }
 
     if let Some(dns) = &plan.dns {
-        if let Err(e) = set_dns_servers(&dns.service, &dns.desired_servers) {
-            cleanup.cleanup();
-            return Err(e);
-        }
+        // Install the restore guard BEFORE mutating DNS so a partial native
+        // write followed by read-back failure is still rolled back.
         cleanup.dns = Some(DnsGuard {
             service: dns.service.clone(),
+            service_uuid: dns.service_uuid.clone(),
             original: dns.original_servers.clone(),
             applied: true,
         });
+        if let Err(e) = set_dns_servers(
+            &dns.service,
+            dns.service_uuid.as_deref(),
+            &dns.desired_servers,
+        ) {
+            let rollback_errors = cleanup.cleanup();
+            return Err(ConfigureError {
+                error: e,
+                rollback_errors,
+            });
+        }
     }
 
     Ok(cleanup)

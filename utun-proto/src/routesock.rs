@@ -375,6 +375,8 @@ fn errno_to_io(errno_: i32) -> io::Error {
 pub struct RouteSocket {
     fd: c_int,
     seq: i32,
+    /// Reusable reply buffer: avoids an 8 KiB allocation per route op.
+    recv_buf: Vec<u8>,
 }
 
 impl RouteSocket {
@@ -383,7 +385,11 @@ impl RouteSocket {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut sock = RouteSocket { fd, seq: 0 };
+        let mut sock = RouteSocket {
+            fd,
+            seq: 0,
+            recv_buf: vec![0u8; 8192],
+        };
         // Best-effort cloexec + 2s receive timeout (route replies are
         // local kernel responses; a timeout means the request was lost).
         unsafe {
@@ -407,7 +413,9 @@ impl RouteSocket {
         Ok(sock)
     }
 
-    fn transact(&mut self, msg: &[u8], seq: i32) -> io::Result<Vec<u8>> {
+    /// Write the request and read until the reply matching `seq` arrives.
+    /// Returns the length of the matched reply inside `self.recv_buf`.
+    fn transact(&mut self, msg: &[u8], seq: i32) -> io::Result<usize> {
         let mut written = 0usize;
         while written < msg.len() {
             let n = unsafe {
@@ -426,9 +434,14 @@ impl RouteSocket {
             }
             written += n as usize;
         }
-        let mut buf = vec![0u8; 8192];
         for _ in 0..64 {
-            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+            let n = unsafe {
+                libc::read(
+                    self.fd,
+                    self.recv_buf.as_mut_ptr() as *mut c_void,
+                    self.recv_buf.len(),
+                )
+            };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 match err.raw_os_error() {
@@ -448,18 +461,29 @@ impl RouteSocket {
                     "routing socket closed",
                 ));
             }
-            let slice = &buf[..n as usize];
-            if slice.len() >= HEADER_LEN {
-                let resp_seq = i32::from_ne_bytes(slice[20..24].try_into().unwrap());
-                if resp_seq == seq {
-                    let msglen = u16::from_ne_bytes([slice[0], slice[1]]) as usize;
-                    if msglen >= HEADER_LEN && msglen <= slice.len() {
-                        return Ok(slice[..msglen].to_vec());
+            let read_len = n as usize;
+            let matched_len = {
+                let slice = &self.recv_buf[..read_len];
+                if slice.len() >= HEADER_LEN {
+                    let resp_seq = i32::from_ne_bytes(slice[20..24].try_into().unwrap());
+                    if resp_seq == seq {
+                        let msglen = u16::from_ne_bytes([slice[0], slice[1]]) as usize;
+                        if msglen >= HEADER_LEN && msglen <= slice.len() {
+                            Some(msglen)
+                        } else {
+                            Some(slice.len())
+                        }
+                    } else {
+                        None
                     }
-                    return Ok(slice.to_vec());
+                } else {
+                    None
                 }
+            };
+            if let Some(len) = matched_len {
+                return Ok(len);
             }
-            // Untmatched notification: skip and keep waiting for ours.
+            // Unmatched notification: skip and keep waiting for ours.
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -479,8 +503,11 @@ impl RouteSocket {
         let seq = self.next_seq();
         let pid = unsafe { libc::getpid() };
         let msg = build_route_message(msg_type, route, pid, seq)?;
-        let reply = self.transact(&msg, seq)?;
-        let parsed = parse_route_message(&reply)?;
+        let len = self.transact(&msg, seq)?;
+        let parsed = {
+            let reply = &self.recv_buf[..len];
+            parse_route_message(reply)?
+        };
         if parsed.errno_ != 0 {
             return Err(errno_to_io(parsed.errno_));
         }
@@ -549,8 +576,11 @@ impl RouteSocket {
         push_segment(&mut msg, &dst_segment);
         push_segment(&mut msg, &mask_segment);
 
-        let reply = self.transact(&msg, seq)?;
-        let parsed = parse_route_message(&reply)?;
+        let len = self.transact(&msg, seq)?;
+        let parsed = {
+            let reply = &self.recv_buf[..len];
+            parse_route_message(reply)?
+        };
         if parsed.errno_ != 0 {
             return Err(errno_to_io(parsed.errno_));
         }

@@ -210,19 +210,26 @@ fn start_tunnel(
         },
     ) {
         Ok(c) => c,
-        Err(e) => {
+        Err(ce) => {
             valid.zeroize_keys();
             drop(utun);
             if journal_written {
-                // configure_with_journal already rolled back whatever it
-                // applied; drop the now-stale journal so startup recovery
-                // does not replay deletes for routes that never landed.
-                // If removal fails, keep the journal: replay is harmless.
-                if let Err(rem) = journal::remove_journal() {
-                    eprintln!("journal: remove after failed configure failed: {rem}");
+                if ce.rollback_errors.is_empty() {
+                    // Rollback completed: drop the now-stale journal so
+                    // startup recovery does not replay deletes for routes
+                    // that never landed.
+                    if let Err(rem) = journal::remove_journal() {
+                        eprintln!("journal: remove after failed configure failed: {rem}");
+                    }
+                } else {
+                    // Rollback was incomplete: retain the journal so the
+                    // next startup replays the remaining cleanup.
+                    eprintln!(
+                        "cleanup: rollback incomplete; journal retained for startup recovery"
+                    );
                 }
             }
-            return Err(format!("network configuration failed: {e}"));
+            return Err(format!("network configuration failed: {}", ce.error));
         }
     };
     let (iface_cfg, peers_cfg) = valid.into_parts();
@@ -349,7 +356,12 @@ fn perform_reconnect_attempt(
         return AttemptOutcome::Failed;
     }
 
-    match start_tunnel(valid, apply_dns, skip_routes) {
+    let net = net_op_lock(state);
+    let net_guard = net.lock().unwrap_or_else(|e| e.into_inner());
+    if cancel() {
+        return AttemptOutcome::Failed;
+    }
+    let result = match start_tunnel(valid, apply_dns, skip_routes) {
         Ok(tunnel) => {
             let mut guard = lock_state(state);
             if stop.load(Ordering::SeqCst)
@@ -359,6 +371,7 @@ fn perform_reconnect_attempt(
                 drop(guard);
                 let mut tunnel = tunnel;
                 tunnel.stop();
+                drop(net_guard);
                 return AttemptOutcome::Failed;
             }
             let iface = tunnel.iface.clone();
@@ -378,7 +391,9 @@ fn perform_reconnect_attempt(
             eprintln!("helper: wake reconnect attempt failed");
             AttemptOutcome::Failed
         }
-    }
+    };
+    drop(net_guard);
+    result
 }
 
 fn handle_wake_reconnect(state: &Arc<Mutex<HelperState>>, stop: &AtomicBool) -> ReconnectOutcome {
@@ -399,7 +414,11 @@ fn handle_wake_reconnect(state: &Arc<Mutex<HelperState>>, stop: &AtomicBool) -> 
 
     eprintln!("helper: wake detected; reconnecting");
     if let Some(mut tunnel) = old_tunnel {
-        if !tunnel.stop_with(false) {
+        let net = net_op_lock(state);
+        let net_guard = net.lock().unwrap_or_else(|e| e.into_inner());
+        let stopped = tunnel.stop_with(false);
+        drop(net_guard);
+        if !stopped {
             // Do not overwrite the retained journal or capture tunnel DNS as
             // the "original"; stay disconnected and leave recovery to startup
             // reconciliation.
@@ -544,6 +563,26 @@ fn cmd_run(args: &[String]) -> i32 {
         return 2;
     };
 
+    // Reconcile any stale cleanup state from a previous crashed helper
+    // before writing a new journal (same guarantee as serve mode).
+    match journal::recover_at_startup() {
+        Ok(o) if o.had_journal => {
+            eprintln!(
+                "journal: recovered stale state route_errors={} dns_failed={}",
+                o.route_errors, o.dns_failed
+            );
+            if o.route_errors > 0 || o.dns_failed {
+                eprintln!("journal: recovery incomplete; refusing to start a new tunnel");
+                return 1;
+            }
+        }
+        Ok(_) => {}
+        Err(_) => {
+            eprintln!("journal: invalid state discarded");
+            let _ = journal::remove_journal();
+        }
+    }
+
     install_signal_handlers();
     let mut monitor = start_power_monitor();
 
@@ -661,6 +700,12 @@ struct HelperState {
     session: Option<ActiveSession>,
     iface: Option<String>,
     generation: u64,
+    /// Serializes network configure/cleanup mutations (connect apply,
+    /// disconnect/wake stop+cleanup) so a stale tunnel's cleanup can never
+    /// interleave with a newer tunnel's apply or journal write. Never held
+    /// while waiting on the state mutex in a conflicting order: state lock
+    /// holders never block on this lock.
+    net_op: Arc<Mutex<()>>,
 }
 
 impl HelperState {
@@ -671,6 +716,7 @@ impl HelperState {
             session: None,
             iface: None,
             generation: 0,
+            net_op: Arc::new(Mutex::new(())),
         }
     }
 
@@ -698,6 +744,10 @@ impl HelperState {
 
 fn lock_state(state: &Mutex<HelperState>) -> std::sync::MutexGuard<'_, HelperState> {
     state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn net_op_lock(state: &Arc<Mutex<HelperState>>) -> Arc<Mutex<()>> {
+    lock_state(state).net_op.clone()
 }
 
 fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_json::Value {
@@ -748,7 +798,7 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
     // during connect. A disconnect during Connecting bumps `generation`
     // (see HelperState::disconnect); the finishing connect checks the
     // generation under the lock and tears its tunnel back down if stale.
-    let generation = {
+    let (generation, net) = {
         let mut guard = lock_state(state);
         if guard.state != TunnelState::Disconnected {
             // During wake reconnect state is Connecting: reject new connects.
@@ -757,8 +807,21 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
         }
         guard.generation = guard.generation.wrapping_add(1);
         guard.state = TunnelState::Connecting;
-        guard.generation
+        guard.iface = None;
+        (guard.generation, guard.net_op.clone())
     };
+    // Serialize the whole apply + journal write under net_op so a stale
+    // cleanup or wake teardown cannot interleave with this configure.
+    let net_guard = net.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let guard = lock_state(state);
+        if guard.generation != generation || guard.state != TunnelState::Connecting {
+            drop(guard);
+            drop(net_guard);
+            valid.zeroize_keys();
+            return ipc::error("connect canceled by disconnect");
+        }
+    }
     match start_tunnel(valid, apply_dns, false) {
         Ok(mut tunnel) => {
             let mut guard = lock_state(state);
@@ -767,6 +830,7 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
                 // we were starting: undo everything we just applied.
                 drop(guard);
                 tunnel.stop();
+                drop(net_guard);
                 drop(secret);
                 eprintln!("helper: connect superseded by disconnect; tunnel torn down");
                 return ipc::error("connect canceled by disconnect");
@@ -777,6 +841,7 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
             guard.session = Some(ActiveSession::with_secret(secret, options));
             guard.state = TunnelState::Connected;
             drop(guard);
+            drop(net_guard);
             eprintln!("helper: connected iface={iface}");
             json!({"ok": true, "iface": iface})
         }
@@ -789,6 +854,7 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
                     guard.session = None;
                 }
             }
+            drop(net_guard);
             drop(secret);
             eprintln!("helper: connect failed");
             ipc::error(e)
@@ -830,8 +896,27 @@ fn handle_request(state: &Arc<Mutex<HelperState>>, req: Request) -> serde_json::
             })
         }
         "disconnect" => {
-            let mut guard = lock_state(state);
-            guard.disconnect();
+            // Cancel any in-flight connect/wake promptly.
+            let net = {
+                let mut guard = lock_state(state);
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.net_op.clone()
+            };
+            // Serialize teardown with any in-flight apply/journal write, but
+            // keep the state mutex free so status/stats keep answering while
+            // engine/route/DNS cleanup runs.
+            let net_guard = net.lock().unwrap_or_else(|e| e.into_inner());
+            let (tunnel, session) = {
+                let mut guard = lock_state(state);
+                guard.state = TunnelState::Disconnected;
+                guard.iface = None;
+                (guard.tunnel.take(), guard.session.take())
+            };
+            if let Some(mut tunnel) = tunnel {
+                tunnel.stop();
+            }
+            drop(session);
+            drop(net_guard);
             eprintln!("helper: disconnected");
             ipc::ok()
         }
@@ -875,7 +960,11 @@ fn handle_client(mut stream: UnixStream, allowed_uid: u32, state: Arc<Mutex<Help
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                let resp = ipc::error("request line rejected");
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut {
+                    // Idle connection timed out: close silently.
+                    break;
+                }
+                let resp = ipc::error_code("request line rejected", "request_line_rejected");
                 let _ = ipc::write_json_line(&mut stream, &resp);
                 break;
             }
@@ -1030,10 +1119,16 @@ fn cmd_serve(args: &[String]) -> i32 {
     // Reconcile any stale cleanup state from a previous crashed instance
     // before accepting new connections.
     match journal::recover_at_startup() {
-        Ok(o) if o.had_journal => eprintln!(
-            "journal: recovered stale state route_errors={} dns_failed={}",
-            o.route_errors, o.dns_failed
-        ),
+        Ok(o) if o.had_journal => {
+            eprintln!(
+                "journal: recovered stale state route_errors={} dns_failed={}",
+                o.route_errors, o.dns_failed
+            );
+            if o.route_errors > 0 || o.dns_failed {
+                eprintln!("journal: recovery incomplete; refusing to start a new tunnel");
+                return 1;
+            }
+        }
         Ok(_) => {}
         Err(_) => {
             eprintln!("journal: invalid state discarded");

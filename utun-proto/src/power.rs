@@ -141,13 +141,13 @@ extern "C" fn power_callback(
             }
             let _ = ctx.events.send(PowerEvent::Sleep);
             if let Some(w) = &ctx.wake_writer {
-                let _ = (&*w).write_all(&[1]);
+                let _ = (&*w).write(&[1]);
             }
         }
         K_IOMESSAGE_SYSTEM_HAS_POWERED_ON => {
             let _ = ctx.events.send(PowerEvent::Wake);
             if let Some(w) = &ctx.wake_writer {
-                let _ = (&*w).write_all(&[1]);
+                let _ = (&*w).write(&[1]);
             }
         }
         K_IOMESSAGE_SYSTEM_WILL_POWER_ON | K_IOMESSAGE_SYSTEM_WILL_NOT_SLEEP => {
@@ -179,6 +179,9 @@ pub fn spawn_power_monitor() -> io::Result<PowerMonitor> {
 
     let (wake_reader, wake_writer) = UnixStream::pair()?;
     wake_reader.set_nonblocking(true)?;
+    // Non-blocking writer: a full socketpair buffer (run mode never drains
+    // the reader) must never block the IOKit power callback thread.
+    wake_writer.set_nonblocking(true)?;
     let thread_stop = Arc::clone(&stop);
     let thread_run_loop = Arc::clone(&run_loop);
     let join = thread::Builder::new()

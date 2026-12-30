@@ -485,21 +485,37 @@ fn recover_at_startup_with_temp_dir() {
     assert_eq!(outcome.route_errors, 1);
     assert!(outcome.dns_failed);
     assert_eq!(calls.len(), state.route_del_args.len() + 1);
+    // Incomplete recovery must retain the journal so the next startup retries.
     assert!(read_journal_at(tmp.path())
         .expect("read after recover")
-        .is_none());
+        .is_some());
 
-    // Second startup with no journal performs no calls.
+    // Next startup replays the retained journal and removes it on success.
     let mut second_calls = 0usize;
     let outcome2 = recover_at_startup_with(tmp.path(), |_program, _args| {
         second_calls += 1;
         Ok(())
     })
-    .expect("recover empty");
-    assert!(!outcome2.had_journal);
+    .expect("recover retained");
+    assert!(outcome2.had_journal);
     assert_eq!(outcome2.route_errors, 0);
     assert!(!outcome2.dns_failed);
-    assert_eq!(second_calls, 0);
+    assert_eq!(second_calls, state.route_del_args.len() + 1);
+    assert!(read_journal_at(tmp.path())
+        .expect("read after second recover")
+        .is_none());
+
+    // Third startup with no journal performs no calls.
+    let mut third_calls = 0usize;
+    let outcome3 = recover_at_startup_with(tmp.path(), |_program, _args| {
+        third_calls += 1;
+        Ok(())
+    })
+    .expect("recover empty");
+    assert!(!outcome3.had_journal);
+    assert_eq!(outcome3.route_errors, 0);
+    assert!(!outcome3.dns_failed);
+    assert_eq!(third_calls, 0);
 }
 
 /// H1 crash-injection: the journal is written from the full cleanup plan
@@ -521,6 +537,7 @@ fn crash_after_journal_before_apply_recovers_at_every_point() {
     ];
     let dns = DnsCleanupPlan {
         service: "Wi-Fi".to_string(),
+        service_uuid: None,
         original_servers: vec!["192.0.2.53".parse::<IpAddr>().unwrap()],
         desired_servers: vec!["10.8.0.53".parse::<IpAddr>().unwrap()],
     };
@@ -592,5 +609,70 @@ fn crash_after_journal_before_apply_recovers_at_every_point() {
                 .is_none(),
             "applied={applied}"
         );
+    }
+}
+
+#[test]
+fn legacy_v1_argv_is_strictly_parsed_and_never_executed_verbatim() {
+    use utun_proto::journal::parse_legacy_del_args;
+
+    let valid = sample_state();
+    for args in &valid.route_del_args {
+        let parsed = parse_legacy_del_args(args, &valid.ifname).expect("valid v1 argv parses");
+        assert_eq!(&route_delete_argv(&parsed), args);
+    }
+
+    // Extra/unknown options, shell-ish characters and wrong grammar are rejected.
+    let bad_cases: Vec<Vec<String>> = vec![
+        vec![
+            "-n".into(),
+            "delete".into(),
+            "-host".into(),
+            "192.0.2.1".into(),
+        ],
+        vec![
+            "-n".into(),
+            "delete".into(),
+            "-host".into(),
+            "192.0.2.1".into(),
+            "-gateway".into(),
+            "192.0.2.254".into(),
+            "-extra".into(),
+            "x".into(),
+        ],
+        vec![
+            "-n".into(),
+            "delete".into(),
+            "-net".into(),
+            "not-a-cidr".into(),
+            "-interface".into(),
+            "utun4".into(),
+        ],
+        vec![
+            "-n".into(),
+            "delete".into(),
+            "-inet6".into(),
+            "-host".into(),
+            "192.0.2.1".into(),
+            "-interface".into(),
+            "utun4".into(),
+        ],
+        vec![
+            "-n".into(),
+            "delete".into(),
+            "-host".into(),
+            "192.0.2.1;rm".into(),
+            "-interface".into(),
+            "utun4".into(),
+        ],
+    ];
+    for args in bad_cases {
+        assert!(
+            parse_legacy_del_args(&args, "utun4").is_err(),
+            "argv must be rejected: {args:?}"
+        );
+        let mut state = valid.clone();
+        state.route_del_args = vec![args];
+        assert!(validate_journal_state(&state).is_err());
     }
 }

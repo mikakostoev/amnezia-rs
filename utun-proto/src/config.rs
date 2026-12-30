@@ -20,7 +20,6 @@
 
 use nblib_awg::core::config::{parse_text, InterfaceConfig, PeerConfig};
 use nblib_awg::core::routing::Cidr;
-use std::borrow::Cow;
 use std::fmt;
 use std::net::{Ipv4Addr, ToSocketAddrs};
 use std::time::Duration;
@@ -198,10 +197,22 @@ impl fmt::Display for ConfigSummary {
 }
 
 /// Validated config + sanitized summary. `Debug` is redacted.
+///
+/// Key material is stored behind `Option` so `Drop` wipes it automatically
+/// on every path that does not hand ownership to the engine via
+/// `into_parts`.
 pub struct ValidatedConfig {
-    interface: InterfaceConfig,
-    peers: Vec<PeerConfig>,
+    interface: Option<InterfaceConfig>,
+    peers: Option<Vec<PeerConfig>>,
     summary: ConfigSummary,
+}
+
+impl Drop for ValidatedConfig {
+    fn drop(&mut self) {
+        if let (Some(iface), Some(peers)) = (self.interface.as_mut(), self.peers.as_mut()) {
+            wipe_config_secrets(iface, peers);
+        }
+    }
 }
 
 impl fmt::Debug for ValidatedConfig {
@@ -266,11 +277,13 @@ impl ValidatedConfig {
     }
 
     pub fn interface(&self) -> &InterfaceConfig {
-        &self.interface
+        self.interface
+            .as_ref()
+            .expect("validated interface present")
     }
 
     pub fn peers(&self) -> &[PeerConfig] {
-        &self.peers
+        self.peers.as_deref().expect("validated peers present")
     }
 
     /// Replace `peers[0].allowed_ips` and keep the sanitized summary in sync.
@@ -278,24 +291,27 @@ impl ValidatedConfig {
         &mut self,
         allowed_ips: &[String],
     ) -> Result<(), ConfigError> {
-        apply_allowed_ips_override(&mut self.peers, allowed_ips)?;
-        self.summary.allowed_ip_count = self.peers[0].allowed_ips.len();
+        let peers = self.peers.as_mut().expect("validated peers present");
+        apply_allowed_ips_override(peers, allowed_ips)?;
+        self.summary.allowed_ip_count = peers[0].allowed_ips.len();
         Ok(())
     }
 
-    /// Consume the wrapper for engine construction.
-    pub fn into_parts(self) -> (InterfaceConfig, Vec<PeerConfig>) {
-        (self.interface, self.peers)
+    /// Consume the wrapper for engine construction. `Drop` then sees empty
+    /// `Option`s and does not wipe the moved-out configs.
+    pub fn into_parts(mut self) -> (InterfaceConfig, Vec<PeerConfig>) {
+        (
+            self.interface.take().expect("validated interface present"),
+            self.peers.take().expect("validated peers present"),
+        )
     }
 
     /// Zeroize all key material held in the wrapped vendor configs (H2).
-    /// Call before dropping a `ValidatedConfig` on any path that does not
-    /// hand the parts to the engine. (Once `into_parts` moves the configs
-    /// into the vendor engine, the engine owns its copies for the tunnel
-    /// lifetime; those are wiped by our boundary wipes on every later
-    /// drop we control.)
+    /// Drop already does this; kept for callers that wipe eagerly.
     pub fn zeroize_keys(&mut self) {
-        wipe_config_secrets(&mut self.interface, &mut self.peers);
+        if let (Some(iface), Some(peers)) = (self.interface.as_mut(), self.peers.as_mut()) {
+            wipe_config_secrets(iface, peers);
+        }
     }
 }
 
@@ -707,10 +723,15 @@ pub fn validate_conf_named(
                         ));
                     }
                     interface_seen = true;
-                    peer_count = 0;
                     section = Some(Section::Interface);
                 }
                 Some(name) if name.eq_ignore_ascii_case("peer") => {
+                    // Reject a second [Peer] during the scan, BEFORE the
+                    // vendor parser runs: it would otherwise resolve
+                    // hostname endpoints itself without our bounded lookup.
+                    if peer_count >= 1 {
+                        return Err(ConfigError::new(line_no, None, ConfigErrorKind::PeerCount));
+                    }
                     peer_count = peer_count.saturating_add(1);
                     peer_seen_masks.push(0);
                     section = Some(Section::Peer);
@@ -854,20 +875,33 @@ pub fn validate_conf_named(
     // then substitute the resolved address afterwards. Literal
     // endpoints take the direct path unchanged (no DNS at all).
     let mut resolve_target: Option<(String, u16)> = None;
-    let parse_input: Cow<'_, str> = match endpoint_raw.as_deref().and_then(hostname_endpoint) {
-        Some((host, port)) => {
-            resolve_target = Some((host, port));
-            Cow::Owned(replace_endpoint_with_placeholder(text, port))
-        }
-        None => Cow::Borrowed(text),
+    // Owned placeholder config (contains the full secret text) is wiped
+    // immediately after the vendor parse, on both success and error paths.
+    let owned_placeholder: Option<String> =
+        match endpoint_raw.as_deref().and_then(hostname_endpoint) {
+            Some((host, port)) => {
+                resolve_target = Some((host, port));
+                Some(replace_endpoint_with_placeholder(text, port))
+            }
+            None => None,
+        };
+    let parse_input: &str = match &owned_placeholder {
+        Some(placeholder) => placeholder.as_str(),
+        None => text,
     };
 
     // Engine parse (lax). Sanitize any error it produces: do not include the
     // engine message, because some of them embed raw values.
-    let (mut iface, mut peers) = match parse_text(&parse_input) {
+    let parsed_result = parse_text(parse_input);
+    if let Some(mut placeholder) = owned_placeholder {
+        crate::wipe_string(&mut placeholder);
+    }
+    let (mut iface, mut peers) = match parsed_result {
         Ok(parsed) => parsed,
         Err(e) => {
-            let msg = e.to_string();
+            // The vendor message can embed raw values: inspect it only long
+            // enough to classify the key name, then wipe it.
+            let mut msg = e.to_string();
             let key = if msg.contains("PrivateKey") {
                 Some("PrivateKey")
             } else if msg.contains("HeaderProtectionKey") {
@@ -885,6 +919,7 @@ pub fn validate_conf_named(
             } else {
                 None
             };
+            crate::wipe_string(&mut msg);
             return Err(ConfigError::engine(0, key));
         }
     };
@@ -956,8 +991,8 @@ pub fn validate_conf_named(
     };
 
     Ok(ValidatedConfig {
-        interface: iface,
-        peers,
+        interface: Some(iface),
+        peers: Some(peers),
         summary,
     })
 }

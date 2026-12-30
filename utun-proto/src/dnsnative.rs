@@ -11,6 +11,9 @@
 //! can never leave DNS half-applied without the fallback also trying.
 //! Empty server lists are rejected here on purpose: clearing DNS keeps
 //! the existing `networksetup -setdnsservers ... Empty` semantics.
+//!
+//! All CoreFoundation objects are wrapped in an RAII guard (`CfOwned`) so
+//! every early error path releases exactly what it acquired.
 
 use std::ffi::{CStr, CString};
 use std::io;
@@ -68,20 +71,52 @@ extern "C" {
     fn CFRelease(t: CfType);
 }
 
+/// Owned CoreFoundation object released exactly once on drop.
+struct CfOwned(CfType);
+
+impl CfOwned {
+    fn new(ptr: CfType, what: &'static str) -> io::Result<Self> {
+        if ptr.is_null() {
+            Err(err_other(what))
+        } else {
+            Ok(Self(ptr))
+        }
+    }
+
+    fn from_copy(ptr: CfType) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self(ptr))
+        }
+    }
+
+    fn as_ptr(&self) -> CfType {
+        self.0
+    }
+}
+
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: each CfOwned owns one +1 reference acquired by a
+            // Create/Copy call.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
 fn err_other(msg: &'static str) -> io::Error {
     io::Error::other(msg)
 }
 
-unsafe fn cf_string_create(s: &str) -> io::Result<CfString> {
+unsafe fn cf_string_create(s: &str) -> io::Result<CfOwned> {
     let cstr = CString::new(s)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "string contains NUL"))?;
     let out = unsafe {
         CFStringCreateWithCString(std::ptr::null(), cstr.as_ptr(), CF_STRING_ENCODING_UTF8)
     };
-    if out.is_null() {
-        return Err(err_other("CFStringCreateWithCString failed"));
-    }
-    Ok(out)
+    CfOwned::new(out, "CFStringCreateWithCString failed")
 }
 
 /// Copy a borrowed CFString into an owned Rust String (never frees the
@@ -132,20 +167,20 @@ pub struct ServiceInfo {
 pub fn copy_all_services() -> io::Result<Vec<ServiceInfo>> {
     unsafe {
         let name = cf_string_create("amneziars-helper")?;
-        let prefs = SCPreferencesCreate(std::ptr::null(), name, std::ptr::null());
-        CFRelease(name);
-        if prefs.is_null() {
-            return Err(err_other("SCPreferencesCreate failed"));
-        }
-        let services = SCNetworkServiceCopyAll(prefs);
-        CFRelease(prefs);
-        if services.is_null() {
-            return Err(err_other("SCNetworkServiceCopyAll failed"));
-        }
-        let count = CFArrayGetCount(services);
+        let prefs = CfOwned::new(
+            SCPreferencesCreate(std::ptr::null(), name.as_ptr(), std::ptr::null()),
+            "SCPreferencesCreate failed",
+        )?;
+        drop(name);
+        let services = CfOwned::new(
+            SCNetworkServiceCopyAll(prefs.as_ptr()),
+            "SCNetworkServiceCopyAll failed",
+        )?;
+        drop(prefs);
+        let count = CFArrayGetCount(services.as_ptr());
         let mut out = Vec::new();
         for i in 0..count {
-            let svc = CFArrayGetValueAtIndex(services, i);
+            let svc = CFArrayGetValueAtIndex(services.as_ptr(), i);
             if svc.is_null() {
                 continue;
             }
@@ -167,21 +202,26 @@ pub fn copy_all_services() -> io::Result<Vec<ServiceInfo>> {
                 bsd_name,
             });
         }
-        CFRelease(services);
         Ok(out)
     }
 }
 
-pub fn service_name_for_device(device: &str) -> io::Result<String> {
+/// Find the service (name + UUID) backing a BSD device like `en0` in one
+/// snapshot, so callers can reuse the UUID for get/set/read-back.
+pub fn service_for_device(device: &str) -> io::Result<ServiceInfo> {
     for svc in copy_all_services()? {
         if svc.bsd_name.as_deref() == Some(device) {
-            return Ok(svc.name);
+            return Ok(svc);
         }
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         "no network service found for device",
     ))
+}
+
+pub fn service_name_for_device(device: &str) -> io::Result<String> {
+    Ok(service_for_device(device)?.name)
 }
 
 pub fn service_uuid_for_name(name: &str) -> io::Result<String> {
@@ -213,37 +253,34 @@ fn parse_server_address(text: &str) -> io::Result<IpAddr> {
     ))
 }
 
-unsafe fn create_store() -> io::Result<CfType> {
+unsafe fn create_store() -> io::Result<CfOwned> {
     let name = cf_string_create("amneziars-helper")?;
-    let store = SCDynamicStoreCreate(std::ptr::null(), name, std::ptr::null(), std::ptr::null());
-    CFRelease(name);
-    if store.is_null() {
-        return Err(err_other("SCDynamicStoreCreate failed"));
-    }
-    Ok(store)
+    let store = SCDynamicStoreCreate(
+        std::ptr::null(),
+        name.as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+    );
+    CfOwned::new(store, "SCDynamicStoreCreate failed")
 }
 
-fn dns_key(uuid: &str) -> io::Result<CfString> {
+fn dns_key(uuid: &str) -> io::Result<CfOwned> {
     // SAFETY: uuid comes from SCNetworkServiceGetServiceID (UUID string).
     unsafe { cf_string_create(&format!("State:/Network/Service/{uuid}/DNS")) }
 }
 
-/// Read the DNS server list for a named service. A missing DNS dict or
+/// Read the DNS server list for a known service UUID. A missing DNS dict or
 /// missing `ServerAddresses` key means "no explicit servers" (empty).
-pub fn get_dns_servers_native(service_name: &str) -> io::Result<Vec<IpAddr>> {
-    let uuid = service_uuid_for_name(service_name)?;
+pub fn get_dns_servers_native_uuid(uuid: &str) -> io::Result<Vec<IpAddr>> {
     unsafe {
         let store = create_store()?;
-        let key = dns_key(&uuid)?;
-        let dict = SCDynamicStoreCopyValue(store, key);
-        CFRelease(key);
-        if dict.is_null() {
-            CFRelease(store);
-            return Ok(Vec::new());
-        }
+        let key = dns_key(uuid)?;
+        let dict = match CfOwned::from_copy(SCDynamicStoreCopyValue(store.as_ptr(), key.as_ptr())) {
+            Some(dict) => dict,
+            None => return Ok(Vec::new()),
+        };
         let servers_key = cf_string_create("ServerAddresses")?;
-        let arr = CFDictionaryGetValue(dict, servers_key);
-        CFRelease(servers_key);
+        let arr = CFDictionaryGetValue(dict.as_ptr(), servers_key.as_ptr());
         let mut out = Vec::new();
         if !arr.is_null() {
             for i in 0..CFArrayGetCount(arr) {
@@ -257,14 +294,68 @@ pub fn get_dns_servers_native(service_name: &str) -> io::Result<Vec<IpAddr>> {
                 out.push(parse_server_address(&text)?);
             }
         }
-        CFRelease(dict);
-        CFRelease(store);
         Ok(out)
     }
 }
 
-/// Set the DNS server list for a named service and verify by read-back.
+/// Read the DNS server list for a named service (resolves UUID first).
+pub fn get_dns_servers_native(service_name: &str) -> io::Result<Vec<IpAddr>> {
+    let uuid = service_uuid_for_name(service_name)?;
+    get_dns_servers_native_uuid(&uuid)
+}
+
+/// Set the DNS server list for a known service UUID and verify by read-back.
 /// Empty lists are rejected: clearing DNS stays with networksetup.
+pub fn set_dns_servers_native_uuid(uuid: &str, servers: &[IpAddr]) -> io::Result<()> {
+    if servers.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty DNS list must use networksetup fallback",
+        ));
+    }
+    unsafe {
+        let store = create_store()?;
+        let key = dns_key(uuid)?;
+        let current = CfOwned::from_copy(SCDynamicStoreCopyValue(store.as_ptr(), key.as_ptr()));
+        let mutable = match &current {
+            None => CFDictionaryCreateMutable(
+                std::ptr::null(),
+                0,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            ),
+            Some(current) => CFDictionaryCreateMutableCopy(std::ptr::null(), 0, current.as_ptr()),
+        };
+        let mutable = CfOwned::new(mutable, "failed to copy DNS dictionary")?;
+        let arr = CfOwned::new(
+            CFArrayCreateMutable(
+                std::ptr::null(),
+                servers.len() as isize,
+                &kCFTypeArrayCallBacks,
+            ),
+            "CFArrayCreateMutable failed",
+        )?;
+        for ip in servers {
+            let text = cf_string_create(&ip.to_string())?;
+            CFArrayAppendValue(arr.as_ptr(), text.as_ptr());
+            drop(text);
+        }
+        let servers_key = cf_string_create("ServerAddresses")?;
+        CFDictionarySetValue(mutable.as_ptr(), servers_key.as_ptr(), arr.as_ptr());
+        let ok = SCDynamicStoreSetValue(store.as_ptr(), key.as_ptr(), mutable.as_ptr());
+        if !ok {
+            return Err(err_other("SCDynamicStoreSetValue failed"));
+        }
+    }
+    // Read-back verification using the same UUID (no service re-enumeration).
+    let readback = get_dns_servers_native_uuid(uuid)?;
+    if readback != servers {
+        return Err(err_other("DNS set verification mismatch"));
+    }
+    Ok(())
+}
+
+/// Set the DNS server list for a named service and verify by read-back.
 pub fn set_dns_servers_native(service_name: &str, servers: &[IpAddr]) -> io::Result<()> {
     if servers.is_empty() {
         return Err(io::Error::new(
@@ -273,67 +364,7 @@ pub fn set_dns_servers_native(service_name: &str, servers: &[IpAddr]) -> io::Res
         ));
     }
     let uuid = service_uuid_for_name(service_name)?;
-    unsafe {
-        let store = create_store()?;
-        let key = dns_key(&uuid)?;
-        let current = SCDynamicStoreCopyValue(store, key);
-        let mutable = if current.is_null() {
-            CFDictionaryCreateMutable(
-                std::ptr::null(),
-                0,
-                &kCFTypeDictionaryKeyCallBacks,
-                &kCFTypeDictionaryValueCallBacks,
-            )
-        } else {
-            CFDictionaryCreateMutableCopy(std::ptr::null(), 0, current)
-        };
-        if mutable.is_null() {
-            if !current.is_null() {
-                CFRelease(current);
-            }
-            CFRelease(key);
-            CFRelease(store);
-            return Err(err_other("failed to copy DNS dictionary"));
-        }
-        let arr = CFArrayCreateMutable(
-            std::ptr::null(),
-            servers.len() as isize,
-            &kCFTypeArrayCallBacks,
-        );
-        if arr.is_null() {
-            CFRelease(mutable);
-            if !current.is_null() {
-                CFRelease(current);
-            }
-            CFRelease(key);
-            CFRelease(store);
-            return Err(err_other("CFArrayCreateMutable failed"));
-        }
-        for ip in servers {
-            let text = cf_string_create(&ip.to_string())?;
-            CFArrayAppendValue(arr, text);
-            CFRelease(text);
-        }
-        let servers_key = cf_string_create("ServerAddresses")?;
-        CFDictionarySetValue(mutable, servers_key, arr);
-        CFRelease(servers_key);
-        let ok = SCDynamicStoreSetValue(store, key, mutable);
-        CFRelease(arr);
-        CFRelease(mutable);
-        if !current.is_null() {
-            CFRelease(current);
-        }
-        CFRelease(key);
-        CFRelease(store);
-        if !ok {
-            return Err(err_other("SCDynamicStoreSetValue failed"));
-        }
-    }
-    let readback = get_dns_servers_native(service_name)?;
-    if readback != servers {
-        return Err(err_other("DNS set verification mismatch"));
-    }
-    Ok(())
+    set_dns_servers_native_uuid(&uuid, servers)
 }
 
 #[cfg(test)]

@@ -116,6 +116,25 @@ impl State {
     }
 }
 
+/// Ordered control operations executed by the single control worker thread.
+/// Serializing them guarantees helper requests arrive in UI click order.
+enum ControlCmd {
+    Connect {
+        name: String,
+        split: SplitPrefs,
+        gen: u64,
+    },
+    Disconnect {
+        gen: u64,
+    },
+    Install,
+    WaitAndConnect {
+        name: String,
+        split: SplitPrefs,
+        gen: u64,
+    },
+}
+
 enum Event {
     Poll {
         gen: u64,
@@ -158,6 +177,12 @@ struct Ivars {
     last_icon: RefCell<String>,
     last_line: RefCell<String>,
     last_toggle: RefCell<String>,
+    last_full: RefCell<Option<bool>>,
+    last_custom: RefCell<Option<bool>>,
+    last_can_remove: RefCell<Option<bool>>,
+    last_selected_idx: RefCell<Option<i64>>,
+    ctrl_tx: RefCell<Option<Sender<ControlCmd>>>,
+    timer: RefCell<Option<Retained<NSTimer>>>,
 }
 
 type RetainedItem = Retained<NSMenuItem>;
@@ -304,13 +329,13 @@ define_class!(
                     state.pending_connect_after_install = false;
                     state.set_info_sticky("Installing helper... (enter your Mac password)");
                 }
-                let Some(tx) = self.ivars().tx.borrow().clone() else {
+                let Some(ctrl) = self.ivars().ctrl_tx.borrow().clone() else {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.install_running = false;
+                    state.set_error("internal error: worker channel unavailable");
                     return;
                 };
-                std::thread::spawn(move || {
-                    let result = run_admin_install();
-                    let _ = tx.send(Event::InstallDone(result));
-                });
+                let _ = ctrl.send(ControlCmd::Install);
             });
         }
 
@@ -338,6 +363,9 @@ define_class!(
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.drain_events();
                 self.refresh_ui();
+            }));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.schedule_next_tick();
             }));
         }
 
@@ -383,6 +411,31 @@ impl Controller {
         self as *const Controller as usize
     }
 
+    /// One-shot adaptive UI timer: 0.5 s while connected/pending/transient
+    /// notice, 2 s disconnected, 5 s when the helper is absent. Eliminates the
+    /// permanent 2 Hz main-thread wakeups while idle.
+    fn schedule_next_tick(&self) {
+        let interval = {
+            let mut state = self.ivars().state.borrow_mut();
+            state.prune_notice();
+            ui_interval(&state)
+        };
+        let any_self: &AnyObject = self;
+        // SAFETY: standard scheduled one-shot timer targeting self.
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                interval.as_secs_f64(),
+                any_self,
+                sel!(timerTick:),
+                None,
+                false,
+            )
+        };
+        if let Some(old) = self.ivars().timer.borrow_mut().replace(timer) {
+            old.invalidate();
+        }
+    }
+
     fn start_connect(&self) {
         let (name, split) = {
             let mut state = self.ivars().state.borrow_mut();
@@ -396,18 +449,13 @@ impl Controller {
             (name, state.prefs.split.clone())
         };
         let gen = self.begin_action();
-        let Some(tx) = self.ivars().tx.borrow().clone() else {
+        let Some(ctrl) = self.ivars().ctrl_tx.borrow().clone() else {
             let mut state = self.ivars().state.borrow_mut();
             state.connect_pending = false;
             state.set_error("internal error: worker channel unavailable");
             return;
         };
-        let addr = self.worker_addr();
-        std::thread::spawn(move || {
-            let result = connect_worker(&name, &split);
-            let _ = tx.send(Event::ConnectDone { gen, result });
-            nudge_main_thread(addr);
-        });
+        let _ = ctrl.send(ControlCmd::Connect { name, split, gen });
     }
 
     fn start_disconnect(&self) {
@@ -418,18 +466,13 @@ impl Controller {
             state.connect_pending = false;
         }
         let gen = self.begin_action();
-        let Some(tx) = self.ivars().tx.borrow().clone() else {
+        let Some(ctrl) = self.ivars().ctrl_tx.borrow().clone() else {
             let mut state = self.ivars().state.borrow_mut();
             state.disconnect_pending = false;
             state.set_error("internal error: worker channel unavailable");
             return;
         };
-        let addr = self.worker_addr();
-        std::thread::spawn(move || {
-            let result = helper::disconnect();
-            let _ = tx.send(Event::DisconnectDone { gen, result });
-            nudge_main_thread(addr);
-        });
+        let _ = ctrl.send(ControlCmd::Disconnect { gen });
     }
 
     fn drain_events(&self) {
@@ -483,15 +526,23 @@ impl Controller {
                                 state.disconnect_pending = false;
                                 state.helper = HelperConn::Unavailable;
                                 if !state.install_running {
-                                    // First Connect on a fresh Mac: offer the one-time
-                                    // admin install right away, then connect automatically.
-                                    state.install_running = true;
-                                    state.pending_connect_after_install = true;
-                                    state.connect_pending = true;
-                                    state.set_info_sticky(
-                                        "Helper not installed - installing... (enter your Mac password)",
-                                    );
-                                    install_now = true;
+                                    if helper::helper_is_installed() {
+                                        // Installed but not answering (restarting
+                                        // or stale socket): never prompt for an
+                                        // admin reinstall here; the poller
+                                        // reconciles once the daemon is back.
+                                        state.set_error("Helper is not responding - retrying...");
+                                    } else {
+                                        // First Connect on a fresh Mac: offer the one-time
+                                        // admin install right away, then connect automatically.
+                                        state.install_running = true;
+                                        state.pending_connect_after_install = true;
+                                        state.connect_pending = true;
+                                        state.set_info_sticky(
+                                            "Helper not installed - installing... (enter your Mac password)",
+                                        );
+                                        install_now = true;
+                                    }
                                 }
                             }
                             Err(HelperError::Other(msg)) => {
@@ -502,13 +553,8 @@ impl Controller {
                         }
                     }
                     if install_now {
-                        let addr = self.worker_addr();
-                        if let Some(tx) = self.ivars().tx.borrow().clone() {
-                            std::thread::spawn(move || {
-                                let result = run_admin_install();
-                                let _ = tx.send(Event::InstallDone(result));
-                                nudge_main_thread(addr);
-                            });
+                        if let Some(ctrl) = self.ivars().ctrl_tx.borrow().clone() {
+                            let _ = ctrl.send(ControlCmd::Install);
                         }
                     }
                     self.wake_poller();
@@ -543,16 +589,15 @@ impl Controller {
                 }
                 Event::InstallDone(Ok(())) => {
                     self.ivars().version.fetch_add(1, Ordering::SeqCst);
-                    let addr = self.worker_addr();
-                    let (pending_connect, tx) = {
+                    let (pending_connect, ctrl) = {
                         let mut state = self.ivars().state.borrow_mut();
                         state.install_running = false;
                         let pending = std::mem::take(&mut state.pending_connect_after_install);
-                        let tx = self.ivars().tx.borrow().clone();
-                        (pending, tx)
+                        let ctrl = self.ivars().ctrl_tx.borrow().clone();
+                        (pending, ctrl)
                     };
                     let gen = self.ivars().version.fetch_add(1, Ordering::SeqCst) + 1;
-                    if let Some(tx) = tx {
+                    if let Some(ctrl) = ctrl {
                         if pending_connect {
                             let (selected, split) = {
                                 let mut state = self.ivars().state.borrow_mut();
@@ -568,48 +613,18 @@ impl Controller {
                                 (selected, split)
                             };
                             if let Some(name) = selected {
-                                std::thread::spawn(move || {
-                                    // Wait briefly for launchd to create the socket,
-                                    // then run the original Connect request.
-                                    let mut ready = false;
-                                    for _ in 0..50 {
-                                        if helper::ping().is_ok() {
-                                            ready = true;
-                                            break;
-                                        }
-                                        std::thread::sleep(Duration::from_millis(100));
-                                    }
-                                    if !ready {
-                                        let _ = tx.send(Event::ConnectDone {
-                                            gen,
-                                            result: Err(HelperError::Other(
-                                                "Helper installed but not responding - check /var/log/amneziars-helper.log".to_string(),
-                                            )),
-                                        });
-                                        nudge_main_thread(addr);
-                                        return;
-                                    }
-                                    let result = connect_worker(&name, &split);
-                                    let _ = tx.send(Event::ConnectDone { gen, result });
-                                    nudge_main_thread(addr);
-                                });
+                                // Wait for the LaunchDaemon socket, then run
+                                // the original Connect on the ordered worker.
+                                let _ = ctrl.send(ControlCmd::WaitAndConnect { name, split, gen });
                             } else {
-                                std::thread::spawn(move || {
-                                    let result = probe_status();
-                                    let _ = tx.send(Event::Poll { gen, result });
-                                    nudge_main_thread(addr);
-                                });
+                                self.wake_poller();
                             }
                         } else {
                             {
                                 let mut state = self.ivars().state.borrow_mut();
                                 state.set_info("Helper installed");
                             }
-                            std::thread::spawn(move || {
-                                let result = probe_status();
-                                let _ = tx.send(Event::Poll { gen, result });
-                                nudge_main_thread(addr);
-                            });
+                            self.wake_poller();
                         }
                     }
                     self.wake_poller();
@@ -719,18 +734,31 @@ impl Controller {
                 *last = toggle_title.to_string();
             }
         }
-        if let Some(item) = ivars.split_full.borrow().as_ref() {
-            item.setState(if full_on { 1 } else { 0 });
+        if *ivars.last_full.borrow() != Some(full_on) {
+            if let Some(item) = ivars.split_full.borrow().as_ref() {
+                item.setState(if full_on { 1 } else { 0 });
+            }
+            ivars.last_full.replace(Some(full_on));
         }
-        if let Some(item) = ivars.split_custom.borrow().as_ref() {
-            item.setState(if custom_on { 1 } else { 0 });
+        if *ivars.last_custom.borrow() != Some(custom_on) {
+            if let Some(item) = ivars.split_custom.borrow().as_ref() {
+                item.setState(if custom_on { 1 } else { 0 });
+            }
+            ivars.last_custom.replace(Some(custom_on));
         }
-        if let Some(item) = ivars.remove_profile_item.borrow().as_ref() {
-            item.setEnabled(can_remove);
+        if *ivars.last_can_remove.borrow() != Some(can_remove) {
+            if let Some(item) = ivars.remove_profile_item.borrow().as_ref() {
+                item.setEnabled(can_remove);
+            }
+            ivars.last_can_remove.replace(Some(can_remove));
         }
-        let profile_items = ivars.profile_items.borrow();
-        for (idx, item) in profile_items.iter().enumerate() {
-            item.setState(if Some(idx) == selected_idx { 1 } else { 0 });
+        let selected_key = selected_idx.map(|i| i as i64).unwrap_or(-1);
+        if *ivars.last_selected_idx.borrow() != Some(selected_key) {
+            let profile_items = ivars.profile_items.borrow();
+            for (idx, item) in profile_items.iter().enumerate() {
+                item.setState(if Some(idx) == selected_idx { 1 } else { 0 });
+            }
+            ivars.last_selected_idx.replace(Some(selected_key));
         }
     }
 }
@@ -767,11 +795,6 @@ fn make_item(mtm: MainThreadMarker, title: &str, action: Option<Sel>) -> Retaine
             ns_string!(""),
         )
     }
-}
-
-fn probe_status() -> Result<HelperStatus, HelperError> {
-    helper::ping()?;
-    helper::status()
 }
 
 fn sanitize_text(input: &str) -> String {
@@ -934,11 +957,19 @@ fn read_config_file(path: &Path) -> Result<(String, String), String> {
     if meta.len() > utun_proto::config::MAX_CONFIG_BYTES as u64 {
         return Err("configuration exceeds maximum size".to_string());
     }
-    let data = fs::read(path).map_err(|_| "could not read file".to_string())?;
+    let mut data = fs::read(path).map_err(|_| "could not read file".to_string())?;
     if data.len() > utun_proto::config::MAX_CONFIG_BYTES {
+        utun_proto::wipe_bytes(&mut data);
         return Err("configuration exceeds maximum size".to_string());
     }
-    let text = String::from_utf8(data).map_err(|_| "file is not valid UTF-8".to_string())?;
+    let text = match String::from_utf8(data) {
+        Ok(text) => text,
+        Err(e) => {
+            let mut bad = e.into_bytes();
+            utun_proto::wipe_bytes(&mut bad);
+            return Err("file is not valid UTF-8".to_string());
+        }
+    };
     Ok((file_stem_name(path), text))
 }
 
@@ -1075,7 +1106,7 @@ fn connect_worker(name: &str, split: &SplitPrefs) -> Result<(), HelperError> {
             obj.insert("apply_dns".to_string(), json!(false));
         }
     }
-    let result = helper::request_slow(&req);
+    let result = helper::request_connect(&req);
     if let Some(Value::String(s)) = req.get_mut("config_b64") {
         utun_proto::wipe_string(s);
     }
@@ -1365,6 +1396,26 @@ fn poll_interval(result: &Result<HelperStatus, HelperError>) -> Duration {
     }
 }
 
+/// Adaptive UI timer cadence: responsive while connected/pending/notice is
+/// visible, slower when idle disconnected/helper absent.
+fn ui_interval(state: &State) -> Duration {
+    if state.connect_pending || state.disconnect_pending || state.install_running {
+        return Duration::from_millis(500);
+    }
+    if let Some(notice) = &state.notice {
+        if notice.expires_at.is_some() {
+            return Duration::from_millis(500);
+        }
+    }
+    match &state.helper {
+        HelperConn::Ok(status) if status.state == "connected" || status.state == "connecting" => {
+            Duration::from_millis(500)
+        }
+        HelperConn::Unavailable => Duration::from_secs(5),
+        HelperConn::Unknown | HelperConn::Ok(_) | HelperConn::Error(_) => Duration::from_secs(2),
+    }
+}
+
 fn main() {
     if let Some(path) = std::env::args().nth(1) {
         std::process::exit(check_only(&PathBuf::from(path)));
@@ -1375,16 +1426,11 @@ fn main() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     let (initial_prefs, prefs_migrated) = prefs::load_prefs_with_status();
-    let helper_conn = match probe_status() {
-        Ok(status) => HelperConn::Ok(status),
-        Err(HelperError::Unavailable) => HelperConn::Unavailable,
-        Err(HelperError::Other(e)) => HelperConn::Error(sanitize_message(&e)),
-    };
 
     let controller = Controller::new(mtm);
     controller.ivars().state.replace(State {
         prefs: initial_prefs,
-        helper: helper_conn,
+        helper: HelperConn::Unknown,
         connect_pending: false,
         disconnect_pending: false,
         install_running: false,
@@ -1402,6 +1448,57 @@ fn main() {
     let (tx, rx) = mpsc::channel::<Event>();
     controller.ivars().tx.replace(Some(tx.clone()));
     controller.ivars().rx.replace(Some(rx));
+
+    // Single ordered control worker: connect/disconnect/install requests are
+    // executed sequentially on one persistent IPC connection, so rapid clicks
+    // reach the helper in UI order instead of racing across threads.
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlCmd>();
+    controller.ivars().ctrl_tx.replace(Some(ctrl_tx));
+    let worker_addr = controller.worker_addr();
+    let worker_tx = tx.clone();
+    std::thread::spawn(move || {
+        for cmd in ctrl_rx {
+            match cmd {
+                ControlCmd::Connect { name, split, gen } => {
+                    let result = connect_worker(&name, &split);
+                    let _ = worker_tx.send(Event::ConnectDone { gen, result });
+                    nudge_main_thread(worker_addr);
+                }
+                ControlCmd::Disconnect { gen } => {
+                    let result = helper::disconnect();
+                    let _ = worker_tx.send(Event::DisconnectDone { gen, result });
+                    nudge_main_thread(worker_addr);
+                }
+                ControlCmd::Install => {
+                    let result = run_admin_install();
+                    let _ = worker_tx.send(Event::InstallDone(result));
+                    nudge_main_thread(worker_addr);
+                }
+                ControlCmd::WaitAndConnect { name, split, gen } => {
+                    // Wait briefly for launchd to create the socket, then run
+                    // the original Connect request.
+                    let mut ready = false;
+                    for _ in 0..50 {
+                        if helper::ping().is_ok() {
+                            ready = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    let result = if ready {
+                        connect_worker(&name, &split)
+                    } else {
+                        Err(HelperError::Other(
+                            "Helper installed but not responding - check /var/log/amneziars-helper.log"
+                                .to_string(),
+                        ))
+                    };
+                    let _ = worker_tx.send(Event::ConnectDone { gen, result });
+                    nudge_main_thread(worker_addr);
+                }
+            }
+        }
+    });
 
     let any_controller: &AnyObject = &controller;
 
@@ -1549,6 +1646,7 @@ fn main() {
     let poll_wake = controller.ivars().poll_wake.clone();
     let version_flag = controller.ivars().version.clone();
     let poll_tx = tx;
+    let poll_addr = worker_addr;
     std::thread::spawn(move || loop {
         if stop_flag.load(Ordering::Relaxed) {
             break;
@@ -1558,15 +1656,18 @@ fn main() {
         let interval = poll_interval(&result);
         // Drop the sample if an action started or finished while we probed:
         // a fresher probe (triggered by wake_poller) will replace it.
-        if version_flag.load(Ordering::SeqCst) == gen_before
-            && poll_tx
+        if version_flag.load(Ordering::SeqCst) == gen_before {
+            if poll_tx
                 .send(Event::Poll {
                     gen: gen_before,
                     result,
                 })
                 .is_err()
-        {
-            break;
+            {
+                break;
+            }
+            // Event-driven UI update instead of waiting for the next timer.
+            nudge_main_thread(poll_addr);
         }
         let (lock, cond) = &*poll_wake;
         let mut wake = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1579,15 +1680,7 @@ fn main() {
         *wake = false;
     });
 
-    let _timer = unsafe {
-        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-            0.5,
-            any_controller,
-            sel!(timerTick:),
-            None,
-            true,
-        )
-    };
+    controller.schedule_next_tick();
 
     app.run();
 }
@@ -1765,6 +1858,27 @@ mod tests {
             ..HelperStatus::disconnected()
         });
         assert_eq!(icon_for(&state), "● AWG");
+    }
+
+    #[test]
+    fn ui_timer_interval_adapts_and_stays_responsive_while_pending() {
+        let mut state = State::default();
+        state.prefs.selected = Some("p1".into());
+        assert_eq!(ui_interval(&state), Duration::from_secs(2));
+        state.helper = HelperConn::Unavailable;
+        assert_eq!(ui_interval(&state), Duration::from_secs(5));
+        state.helper = HelperConn::Ok(HelperStatus {
+            state: "connected".into(),
+            ..HelperStatus::disconnected()
+        });
+        assert_eq!(ui_interval(&state), Duration::from_millis(500));
+        state.helper = HelperConn::Ok(HelperStatus::disconnected());
+        assert_eq!(ui_interval(&state), Duration::from_secs(2));
+        state.disconnect_pending = true;
+        assert_eq!(ui_interval(&state), Duration::from_millis(500));
+        state.disconnect_pending = false;
+        state.connect_pending = true;
+        assert_eq!(ui_interval(&state), Duration::from_millis(500));
     }
 
     #[test]

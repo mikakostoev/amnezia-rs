@@ -15,6 +15,8 @@ use std::time::Duration;
 pub const SOCKET_PATH: &str = "/var/run/amneziars-helper.sock";
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const HELPER_BINARY_PATH: &str = "/usr/local/libexec/amneziars-helper";
+const HELPER_PLIST_PATH: &str = "/Library/LaunchDaemons/dev.amneziars.helper.plist";
 /// connect/disconnect can take longer: the helper runs route/DNS commands
 /// synchronously before replying.
 const SLOW_IO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -71,12 +73,26 @@ fn sanitize_text(s: &str) -> String {
 /// Open one request/response exchange with the helper (2 s read/write
 /// timeout for status polling). Returns the response object when `ok` is true.
 pub fn request(req: &Value) -> Result<Value, HelperError> {
-    request_with_timeout(req, IO_TIMEOUT)
+    request_with_timeout(req, IO_TIMEOUT, true)
 }
 
-/// Same as `request`, but with a longer timeout for connect/disconnect.
+/// Same as `request`, but with a longer timeout for disconnect (idempotent).
 pub fn request_slow(req: &Value) -> Result<Value, HelperError> {
-    request_with_timeout(req, SLOW_IO_TIMEOUT)
+    request_with_timeout(req, SLOW_IO_TIMEOUT, true)
+}
+
+/// Connect is NOT retried automatically on IO timeout: the helper may have
+/// already received the request and be applying routes/DNS, so a blind resend
+/// could hit "tunnel is already active". The UI reconciles via status polling.
+pub fn request_connect(req: &Value) -> Result<Value, HelperError> {
+    request_with_timeout(req, SLOW_IO_TIMEOUT, false)
+}
+
+/// True when the fixed root-helper install artifacts exist. Used to avoid
+/// prompting for an admin reinstall when the daemon is merely restarting or
+/// briefly unreachable.
+pub fn helper_is_installed() -> bool {
+    Path::new(HELPER_BINARY_PATH).is_file() && Path::new(HELPER_PLIST_PATH).is_file()
 }
 
 struct PersistentConn {
@@ -97,6 +113,9 @@ thread_local! {
 
 enum ExchangeError {
     Io(std::io::Error),
+    /// Framing/protocol violation: the persistent connection is desynced
+    /// and must be dropped before any subsequent request.
+    Protocol(HelperError),
     Helper(HelperError),
 }
 
@@ -121,7 +140,7 @@ fn exchange(
     })?;
     if line.len() > MAX_LINE_BYTES {
         utun_proto::wipe_bytes(&mut line);
-        return Err(ExchangeError::Helper(HelperError::Other(
+        return Err(ExchangeError::Protocol(HelperError::Other(
             "Helper IPC request is too large".to_string(),
         )));
     }
@@ -154,7 +173,7 @@ fn exchange(
     }
     if response.len() > MAX_LINE_BYTES {
         utun_proto::wipe_bytes(&mut response);
-        return Err(ExchangeError::Helper(HelperError::Other(
+        return Err(ExchangeError::Protocol(HelperError::Other(
             "Helper IPC response is too large".to_string(),
         )));
     }
@@ -163,7 +182,7 @@ fn exchange(
     }
     if response.is_empty() {
         utun_proto::wipe_bytes(&mut response);
-        return Err(ExchangeError::Helper(HelperError::Other(
+        return Err(ExchangeError::Protocol(HelperError::Other(
             "Helper returned an empty response".to_string(),
         )));
     }
@@ -171,7 +190,7 @@ fn exchange(
         Ok(v) => v,
         Err(_) => {
             utun_proto::wipe_bytes(&mut response);
-            return Err(ExchangeError::Helper(HelperError::Other(
+            return Err(ExchangeError::Protocol(HelperError::Other(
                 "Helper returned invalid JSON".to_string(),
             )));
         }
@@ -187,9 +206,12 @@ fn exchange(
             .and_then(Value::as_str)
             .map(sanitize_text)
             .unwrap_or_else(|| "helper error".to_string());
-        if msg == "request line rejected" {
+        let code = value.get("code").and_then(Value::as_str);
+        if code == Some("request_line_rejected")
+            || (code.is_none() && msg == "request line rejected")
+        {
             // Stale connection (helper-side idle read timeout closed it):
-            // treat as IO failure so the caller reconnects and retries.
+            // treat as IO failure so an idempotent caller reconnects.
             return Err(ExchangeError::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "helper closed the idle connection",
@@ -199,9 +221,14 @@ fn exchange(
     }
 }
 
-fn request_with_timeout(req: &Value, timeout: Duration) -> Result<Value, HelperError> {
+fn request_with_timeout(
+    req: &Value,
+    timeout: Duration,
+    allow_retry: bool,
+) -> Result<Value, HelperError> {
     let mut last_io: Option<io::Error> = None;
-    for _attempt in 0..2 {
+    let attempts = if allow_retry { 2 } else { 1 };
+    for _attempt in 0..attempts {
         let result = CONN.with(|slot| {
             let mut slot = slot.borrow_mut();
             if slot.is_none() {
@@ -223,6 +250,10 @@ fn request_with_timeout(req: &Value, timeout: Duration) -> Result<Value, HelperE
         match result {
             Ok(value) => return Ok(value),
             Err(ExchangeError::Helper(h)) => return Err(h),
+            Err(ExchangeError::Protocol(h)) => {
+                CONN.with(|slot| *slot.borrow_mut() = None);
+                return Err(h);
+            }
             Err(ExchangeError::Io(e)) => {
                 CONN.with(|slot| *slot.borrow_mut() = None);
                 last_io = Some(e);

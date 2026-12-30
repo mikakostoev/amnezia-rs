@@ -23,7 +23,7 @@ use std::io;
 use std::os::raw::{c_int, c_void};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const EAGAIN_RETRY: Duration = Duration::from_millis(5);
@@ -69,32 +69,85 @@ pub struct UtunDevice {
     mtu: u32,
     fd: c_int,
     closed: AtomicBool,
-    io: Option<smol::Async<BorrowedFd>>,
+    /// Number of in-flight read/write futures currently touching `fd`.
+    /// `close` sets `closed` under this mutex, wakes waiters, waits for the
+    /// count to drain, drops the reactor registration while the fd is still
+    /// open, and only then closes the fd. This prevents raw libc I/O or
+    /// reactor deregistration against a recycled fd number.
+    active_io: Mutex<usize>,
+    idle_cv: Condvar,
+    io: Mutex<Option<Arc<smol::Async<BorrowedFd>>>>,
+    closed_tx: smol::channel::Sender<()>,
+    closed_rx: smol::channel::Receiver<()>,
     rx_dropped: AtomicU64,
     eagain_retries: AtomicU64,
+}
+
+/// RAII marker that keeps `fd` alive while a read/write future runs.
+struct IoGuard<'a> {
+    dev: &'a UtunDevice,
+}
+
+impl Drop for IoGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.dev.active_io.lock().unwrap_or_else(|e| e.into_inner());
+        *active -= 1;
+        if *active == 0 {
+            self.dev.idle_cv.notify_all();
+        }
+    }
 }
 
 impl UtunDevice {
     fn new(utun: Utun, mtu: u32) -> Self {
         let name = utun.name().to_string();
         let fd = utun.into_raw_fd();
-        let io = smol::Async::new(BorrowedFd(fd)).ok();
+        let io = smol::Async::new(BorrowedFd(fd)).ok().map(Arc::new);
+        let (closed_tx, closed_rx) = smol::channel::unbounded();
         Self {
             name,
             mtu,
             fd,
             closed: AtomicBool::new(false),
-            io,
+            active_io: Mutex::new(0),
+            idle_cv: Condvar::new(),
+            io: Mutex::new(io),
+            closed_tx,
+            closed_rx,
             rx_dropped: AtomicU64::new(0),
             eagain_retries: AtomicU64::new(0),
         }
     }
 
+    fn begin_io(&self) -> Option<IoGuard<'_>> {
+        let mut active = self.active_io.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        *active += 1;
+        drop(active);
+        Some(IoGuard { dev: self })
+    }
+
     pub fn close(&self) {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            unsafe {
-                libc::close(self.fd);
-            }
+        let mut active = self.active_io.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Wake parked readiness waiters (read/write loops select on this).
+        for _ in 0..8 {
+            let _ = self.closed_tx.try_send(());
+        }
+        while *active > 0 {
+            active = self.idle_cv.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(active);
+        // No I/O in flight: deregister from the reactor while the fd is
+        // still open, then close it exactly once.
+        let reg = self.io.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(reg);
+        unsafe {
+            libc::close(self.fd);
         }
     }
 
@@ -116,24 +169,50 @@ impl UtunDevice {
     /// wakes readiness waiters. Falls back to the 5 ms timer when
     /// reactor registration was unavailable.
     async fn wait_readable(&self) {
-        if let Some(io) = &self.io {
-            let _ = io.readable().await;
+        let io = self.io.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(io) = io {
+            let closed = async {
+                let _ = self.closed_rx.recv().await;
+            };
+            let readable = async {
+                let _ = io.readable().await;
+            };
+            smol::future::or(readable, closed).await;
         } else {
-            smol::Timer::after(EAGAIN_RETRY).await;
+            let closed = async {
+                let _ = self.closed_rx.recv().await;
+            };
+            let timeout = async {
+                smol::Timer::after(EAGAIN_RETRY).await;
+            };
+            smol::future::or(timeout, closed).await;
         }
     }
 
     async fn wait_writable(&self) {
-        if let Some(io) = &self.io {
+        let io = self.io.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(io) = io {
             // Capped: a blocked write is rare, and the cap guarantees
             // prompt `closed` re-checks even if writable never fires.
             let timeout = async {
                 smol::Timer::after(EAGAIN_RETRY).await;
-                Ok::<(), io::Error>(())
             };
-            let _ = smol::future::or(io.writable(), timeout).await;
+            let closed = async {
+                let _ = self.closed_rx.recv().await;
+            };
+            let writable = async {
+                let _ = io.writable().await;
+            };
+            // Race writable, the shutdown signal, and the 5 ms cap.
+            smol::future::or(smol::future::or(writable, closed), timeout).await;
         } else {
-            smol::Timer::after(EAGAIN_RETRY).await;
+            let closed = async {
+                let _ = self.closed_rx.recv().await;
+            };
+            let timeout = async {
+                smol::Timer::after(EAGAIN_RETRY).await;
+            };
+            smol::future::or(timeout, closed).await;
         }
     }
 }
@@ -200,15 +279,15 @@ impl TunDevice for UtunDevice {
         Self: Sync + 'async_trait,
     {
         Box::pin(async move {
-            if self.is_closed() {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let Some(_guard) = self.begin_io() else {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "utun device closed",
                 ));
-            }
-            if buf.is_empty() {
-                return Ok(0);
-            }
+            };
             loop {
                 if self.is_closed() {
                     return Err(io::Error::new(
@@ -265,6 +344,12 @@ impl TunDevice for UtunDevice {
             }
             let mut af = af_header_for_payload(buf)?;
             let total = af.len() + buf.len();
+            let Some(_guard) = self.begin_io() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "utun device closed",
+                ));
+            };
             loop {
                 if self.is_closed() {
                     return Err(io::Error::new(
@@ -419,10 +504,10 @@ pub fn start(
         iface,
         peers,
         device.clone(),
-        false, // print_stats
-        false, // log_ips
-        1,     // user_packet_workers
-        0,     // user_buffer_bytes (engine default)
+        false,           // print_stats
+        false,           // log_ips
+        1,               // user_packet_workers
+        4 * 1024 * 1024, // user_buffer_bytes: modest per-socket UDP budget
     )) {
         Ok(node) => node,
         Err(e) => {
