@@ -2,7 +2,7 @@
 //! `~/Library/Application Support/AmneziaRust/prefs.json`.
 //!
 //! Full `.conf` text lives only in the Keychain. This file contains profile
-//! names, the selected name, and split-tunneling CIDRs.
+//! names, the selected name, and split-tunneling CIDRs/domains.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -20,7 +20,10 @@ pub enum SplitPrefs {
     #[default]
     Full,
     Custom {
+        #[serde(default)]
         cidrs: Vec<String>,
+        #[serde(default)]
+        domains: Vec<String>,
     },
 }
 
@@ -81,6 +84,41 @@ pub fn normalize_cidr(input: &str) -> Result<String, String> {
     }
 }
 
+/// Normalize a domain name to lowercase ASCII form. Domains must contain a
+/// dot (so a bare invalid token is not silently accepted as a hostname).
+/// Error text never echoes the rejected input.
+pub fn normalize_domain(input: &str) -> Result<String, String> {
+    if input.is_empty() || input.chars().any(|c| c.is_whitespace()) {
+        return Err("invalid domain".to_string());
+    }
+    let trimmed = input.strip_suffix('.').unwrap_or(input);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err("invalid domain".to_string());
+    }
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return Err("expected a domain, not an IP address".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.contains('.') {
+        return Err("invalid domain".to_string());
+    }
+    for label in lower.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err("invalid domain".to_string());
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("invalid domain".to_string());
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err("invalid domain".to_string());
+        }
+    }
+    Ok(lower)
+}
+
 pub fn prefs_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
@@ -115,20 +153,32 @@ pub fn normalize_and_migrate(mut prefs: Prefs) -> (Prefs, bool) {
             prefs.selected = None;
         }
     }
-    if let SplitPrefs::Custom { cidrs } = &prefs.split {
-        let mut clean = Vec::new();
+    if let SplitPrefs::Custom { cidrs, domains } = &prefs.split {
+        let mut clean_cidrs = Vec::new();
         let mut seen_cidrs = HashSet::new();
         for cidr in cidrs {
             if let Ok(norm) = normalize_cidr(cidr) {
                 if seen_cidrs.insert(norm.clone()) {
-                    clean.push(norm);
+                    clean_cidrs.push(norm);
                 }
             }
         }
-        prefs.split = if clean.is_empty() {
+        let mut clean_domains = Vec::new();
+        let mut seen_domains = HashSet::new();
+        for domain in domains {
+            if let Ok(norm) = normalize_domain(domain) {
+                if seen_domains.insert(norm.clone()) {
+                    clean_domains.push(norm);
+                }
+            }
+        }
+        prefs.split = if clean_cidrs.is_empty() && clean_domains.is_empty() {
             SplitPrefs::Full
         } else {
-            SplitPrefs::Custom { cidrs: clean }
+            SplitPrefs::Custom {
+                cidrs: clean_cidrs,
+                domains: clean_domains,
+            }
         };
     }
     (prefs, migrated)
@@ -221,12 +271,14 @@ mod tests {
             selected: None,
             split: SplitPrefs::Custom {
                 cidrs: vec!["192.0.2.0/24".into()],
+                domains: vec!["example.com".into()],
             },
         };
         let v: serde_json::Value = serde_json::to_value(&custom).unwrap();
         assert!(v["selected"].is_null());
         assert_eq!(v["split"]["mode"], "custom");
         assert_eq!(v["split"]["cidrs"][0], "192.0.2.0/24");
+        assert_eq!(v["split"]["domains"][0], "example.com");
 
         let round: Prefs = serde_json::from_value(v).unwrap();
         assert_eq!(round.storage_version, STORAGE_VERSION);
@@ -257,7 +309,8 @@ mod tests {
         assert_eq!(
             migrated.split,
             SplitPrefs::Custom {
-                cidrs: vec!["192.0.2.5/32".into(), "192.0.2.0/24".into()]
+                cidrs: vec!["192.0.2.5/32".into(), "192.0.2.0/24".into()],
+                domains: vec![],
             }
         );
 
@@ -300,5 +353,24 @@ mod tests {
         assert!(!err.contains("SECRET"));
         assert!(normalize_cidr("192.0.2.1/33").is_err());
         assert!(normalize_cidr(" 192.0.2.1").is_err());
+    }
+
+    #[test]
+    fn domain_normalization_is_strict_and_value_free() {
+        assert_eq!(
+            normalize_domain("Telemost.Yandex.RU.").unwrap(),
+            "telemost.yandex.ru"
+        );
+        assert_eq!(
+            normalize_domain("sub.example.com").unwrap(),
+            "sub.example.com"
+        );
+        let err = normalize_domain("bogus-SECRET").unwrap_err();
+        assert!(!err.contains("SECRET"));
+        assert!(normalize_domain("https://example.com").is_err());
+        assert!(normalize_domain("example.com/path").is_err());
+        assert!(normalize_domain("192.0.2.1").is_err());
+        assert!(normalize_domain("*.example.com").is_err());
+        assert!(normalize_domain("-bad.example.com").is_err());
     }
 }

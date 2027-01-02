@@ -281,20 +281,19 @@ define_class!(
         fn split_custom_action(&self, _sender: Option<&AnyObject>) {
             self.run(|| {
                 let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Address list (.txt)", &["txt"])
-                    .set_title("Addresses file - one IP or IP/prefix per line")
+                    .add_filter("Address/domain list (.txt)", &["txt"])
+                    .set_title("List file - one IP/CIDR or domain per line")
                     .pick_file()
                 else {
                     return;
                 };
                 match service::read_split_file(&path) {
-                    Ok(cidrs) => {
+                    Ok(split) => {
                         let mut state = self.ivars().state.borrow_mut();
                         let active = is_tunnel_active(&state);
                         state.clear_notice();
-                        let result =
-                            service::set_split(&mut state.prefs, SplitPrefs::Custom { cidrs })
-                                .and_then(|()| service::save_prefs(&state.prefs));
+                        let result = service::set_split(&mut state.prefs, split)
+                            .and_then(|()| service::save_prefs(&state.prefs));
                         match result {
                             Ok(()) => {
                                 if active {
@@ -834,7 +833,12 @@ fn is_tunnel_active(state: &State) -> bool {
 fn split_label(split: &SplitPrefs) -> String {
     match split {
         SplitPrefs::Full => "full tunnel".to_string(),
-        SplitPrefs::Custom { cidrs } => format!("my addresses only ({})", cidrs.len()),
+        SplitPrefs::Custom { cidrs, domains } => {
+            format!(
+                "my addresses/domains only ({})",
+                cidrs.len() + domains.len()
+            )
+        }
     }
 }
 
@@ -1159,7 +1163,7 @@ fn main() {
     }
     let split_custom = make_item(
         mtm,
-        "Only my addresses (from file)...",
+        "Only my addresses/domains (from file)...",
         Some(sel!(splitCustomAction:)),
     );
     unsafe {

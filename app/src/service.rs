@@ -18,6 +18,7 @@ use base64::Engine as _;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
+use std::net::ToSocketAddrs;
 use std::path::Path;
 use std::time::Duration;
 use utun_proto::config::{ConfigSummary, MAX_CONFIG_BYTES};
@@ -40,6 +41,7 @@ pub enum ServiceErrorKind {
     NoProfileSelected,
     TunnelActive,
     InvalidInput,
+    DomainResolution,
     Io,
     Keychain,
     Prefs,
@@ -71,6 +73,7 @@ impl ServiceError {
             ServiceErrorKind::NoProfileSelected => "no_profile_selected",
             ServiceErrorKind::TunnelActive => "tunnel_active",
             ServiceErrorKind::InvalidInput => "invalid_input",
+            ServiceErrorKind::DomainResolution => "domain_resolution_failed",
             ServiceErrorKind::Io => "io_error",
             ServiceErrorKind::Keychain => "keychain_error",
             ServiceErrorKind::Prefs => "prefs_error",
@@ -85,6 +88,7 @@ impl ServiceError {
             ServiceErrorKind::HelperUnavailable => 3,
             ServiceErrorKind::Helper
             | ServiceErrorKind::TunnelActive
+            | ServiceErrorKind::DomainResolution
             | ServiceErrorKind::Io
             | ServiceErrorKind::Keychain
             | ServiceErrorKind::Prefs
@@ -231,9 +235,9 @@ pub fn read_config_stdin(name: &str) -> Result<(String, String), ServiceError> {
     config_from_bytes(data, sanitize_profile_name(name))
 }
 
-/// Read a split-tunneling address list (`.txt`, one IP or `IP/prefix` per
+/// Read a split-tunneling list (`.txt`, one IP, `IP/prefix` or domain per
 /// line, `#` comments allowed), normalized and de-duplicated.
-pub fn read_split_file(path: &Path) -> Result<Vec<String>, ServiceError> {
+pub fn read_split_file(path: &Path) -> Result<SplitPrefs, ServiceError> {
     let meta = fs::metadata(path).map_err(|_| invalid_input("could not read file"))?;
     if !meta.is_file() {
         return Err(invalid_input("not a regular file"));
@@ -242,23 +246,31 @@ pub fn read_split_file(path: &Path) -> Result<Vec<String>, ServiceError> {
         return Err(invalid_input("address list is too large"));
     }
     let text = fs::read_to_string(path).map_err(|_| invalid_input("could not read file"))?;
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut cidrs = Vec::new();
+    let mut domains = Vec::new();
+    let mut seen_cidrs = HashSet::new();
+    let mut seen_domains = HashSet::new();
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let cidr = prefs::normalize_cidr(trimmed)
+        if let Ok(cidr) = prefs::normalize_cidr(trimmed) {
+            if seen_cidrs.insert(cidr.clone()) {
+                cidrs.push(cidr);
+            }
+            continue;
+        }
+        let domain = prefs::normalize_domain(trimmed)
             .map_err(|e| invalid_input(format!("bad line {}: {}", idx + 1, e)))?;
-        if seen.insert(cidr.clone()) {
-            out.push(cidr);
+        if seen_domains.insert(domain.clone()) {
+            domains.push(domain);
         }
     }
-    if out.is_empty() {
+    if cidrs.is_empty() && domains.is_empty() {
         return Err(invalid_input("list is empty"));
     }
-    Ok(out)
+    Ok(SplitPrefs::Custom { cidrs, domains })
 }
 
 // ---------------------------------------------------------------------------
@@ -366,42 +378,96 @@ pub fn select_profile(prefs: &mut Prefs, name: &str) -> Result<(), ServiceError>
 // Split tunneling.
 // ---------------------------------------------------------------------------
 
-/// Normalize and install a split-tunneling preference. Custom CIDRs are
-/// normalized/deduplicated; an empty custom list is rejected. Does not
-/// persist `prefs`.
+/// Normalize and install a split-tunneling preference. Custom CIDRs and
+/// domains are normalized/deduplicated; an empty custom list is rejected.
+/// Does not persist `prefs`.
 pub fn set_split(prefs: &mut Prefs, split: SplitPrefs) -> Result<(), ServiceError> {
     let normalized = match split {
         SplitPrefs::Full => SplitPrefs::Full,
-        SplitPrefs::Custom { cidrs } => {
-            let mut out = Vec::new();
-            let mut seen = HashSet::new();
+        SplitPrefs::Custom { cidrs, domains } => {
+            let mut clean_cidrs = Vec::new();
+            let mut seen_cidrs = HashSet::new();
             for cidr in &cidrs {
                 let norm = prefs::normalize_cidr(cidr).map_err(invalid_input)?;
-                if seen.insert(norm.clone()) {
-                    out.push(norm);
+                if seen_cidrs.insert(norm.clone()) {
+                    clean_cidrs.push(norm);
                 }
             }
-            if out.is_empty() {
+            let mut clean_domains = Vec::new();
+            let mut seen_domains = HashSet::new();
+            for domain in &domains {
+                let norm = prefs::normalize_domain(domain).map_err(invalid_input)?;
+                if seen_domains.insert(norm.clone()) {
+                    clean_domains.push(norm);
+                }
+            }
+            if clean_cidrs.is_empty() && clean_domains.is_empty() {
                 return Err(invalid_input("address list is empty"));
             }
-            SplitPrefs::Custom { cidrs: out }
+            SplitPrefs::Custom {
+                cidrs: clean_cidrs,
+                domains: clean_domains,
+            }
         }
     };
     prefs.split = normalized;
     Ok(())
 }
 
-/// Resolve connect IPC options from persisted split prefs plus explicit
-/// overrides (CLI `--allowed-ips` / `--no-dns`). Precedence: an explicit
-/// `--allowed-ips` list replaces the split list; `--no-dns` forces
-/// `apply_dns=false`; otherwise a custom split implies `apply_dns=false`
-/// (GUI behavior) and a full split leaves both fields unset (helper
-/// defaults). Returns `(allowed_ips, apply_dns)` for the IPC request.
-pub fn connect_options_for(
+/// Bounded resolver timeout for split-tunneling domain entries.
+const SPLIT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
+
+fn resolution_error(index: usize) -> ServiceError {
+    ServiceError::new(
+        ServiceErrorKind::DomainResolution,
+        format!("could not resolve split domain at index {index}"),
+    )
+}
+
+/// Resolve one domain to canonical `/32` and `/128` CIDRs. Runs the blocking
+/// lookup on a detached thread with a hard timeout; errors never echo the
+/// hostname (security invariant).
+fn resolve_domain_cidrs(domain: &str, index: usize) -> Result<Vec<String>, ServiceError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let query = format!("{domain}:0");
+    std::thread::spawn(move || {
+        let _ = tx.send(
+            query
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<std::net::SocketAddr>>()),
+        );
+    });
+    let addrs = rx
+        .recv_timeout(SPLIT_RESOLVE_TIMEOUT)
+        .map_err(|_| resolution_error(index))?
+        .map_err(|_| resolution_error(index))?;
+    let mut out = Vec::new();
+    for addr in addrs {
+        let ip = addr.ip();
+        let cidr = if ip.is_ipv4() {
+            format!("{ip}/32")
+        } else {
+            format!("{ip}/128")
+        };
+        if !out.contains(&cidr) {
+            out.push(cidr);
+        }
+    }
+    if out.is_empty() {
+        return Err(resolution_error(index));
+    }
+    Ok(out)
+}
+
+fn connect_options_with_resolver<F>(
     split: &SplitPrefs,
     allowed_override: Option<&[String]>,
     no_dns: bool,
-) -> Result<(Option<Vec<String>>, Option<bool>), ServiceError> {
+    mut resolve_domain: F,
+) -> Result<(Option<Vec<String>>, Option<bool>), ServiceError>
+where
+    F: FnMut(&str, usize) -> Result<Vec<String>, ServiceError>,
+{
     let allowed = match allowed_override {
         Some(list) => {
             let mut out = Vec::new();
@@ -418,7 +484,30 @@ pub fn connect_options_for(
             Some(out)
         }
         None => match split {
-            SplitPrefs::Custom { cidrs } => Some(cidrs.clone()),
+            SplitPrefs::Custom { cidrs, domains } => {
+                let mut out = Vec::new();
+                let mut seen = HashSet::new();
+                for cidr in cidrs {
+                    let norm = prefs::normalize_cidr(cidr).map_err(invalid_input)?;
+                    if seen.insert(norm.clone()) {
+                        out.push(norm);
+                    }
+                }
+                for (idx, domain) in domains.iter().enumerate() {
+                    let norm = prefs::normalize_domain(domain).map_err(invalid_input)?;
+                    let resolved = resolve_domain(&norm, idx + 1)?;
+                    for cidr in resolved {
+                        let norm = prefs::normalize_cidr(&cidr).map_err(invalid_input)?;
+                        if seen.insert(norm.clone()) {
+                            out.push(norm);
+                        }
+                    }
+                }
+                if out.is_empty() {
+                    return Err(invalid_input("address list is empty"));
+                }
+                Some(out)
+            }
             SplitPrefs::Full => None,
         },
     };
@@ -429,6 +518,22 @@ pub fn connect_options_for(
             None
         };
     Ok((allowed, apply_dns))
+}
+
+/// Resolve connect IPC options from persisted split prefs plus explicit
+/// overrides (CLI `--allowed-ips` / `--no-dns`). Precedence: an explicit
+/// `--allowed-ips` list replaces the split list; `--no-dns` forces
+/// `apply_dns=false`; otherwise a custom split implies `apply_dns=false`
+/// (GUI behavior) and a full split leaves both fields unset (helper
+/// defaults). Domain entries are resolved fresh on every call so changing
+/// DNS answers are picked up on reconnect. Returns `(allowed_ips, apply_dns)`
+/// for the IPC request.
+pub fn connect_options_for(
+    split: &SplitPrefs,
+    allowed_override: Option<&[String]>,
+    no_dns: bool,
+) -> Result<(Option<Vec<String>>, Option<bool>), ServiceError> {
+    connect_options_with_resolver(split, allowed_override, no_dns, resolve_domain_cidrs)
 }
 
 // ---------------------------------------------------------------------------
@@ -516,7 +621,13 @@ pub fn connect_profile_with_options(
             ));
         }
     };
-    let (allowed, apply_dns) = connect_options_for(split, allowed_override, no_dns)?;
+    let (allowed, apply_dns) = match connect_options_for(split, allowed_override, no_dns) {
+        Ok(options) => options,
+        Err(e) => {
+            utun_proto::wipe_string(&mut text);
+            return Err(e);
+        }
+    };
     let result = connect_with_config_bytes(
         text.as_bytes(),
         allowed.as_deref(),
@@ -559,6 +670,7 @@ mod tests {
         let full = SplitPrefs::Full;
         let custom = SplitPrefs::Custom {
             cidrs: vec!["192.0.2.0/24".into()],
+            domains: vec![],
         };
         // Full tunnel: helper defaults (no override fields).
         assert_eq!(
@@ -588,6 +700,41 @@ mod tests {
     }
 
     #[test]
+    fn connect_options_resolve_domains_and_dedupe() {
+        let split = SplitPrefs::Custom {
+            cidrs: vec!["192.0.2.0/24".into()],
+            domains: vec!["example.com".into()],
+        };
+        let mut calls = Vec::new();
+        let (allowed, apply_dns) =
+            connect_options_with_resolver(&split, None, false, |domain, index| {
+                calls.push((domain.to_string(), index));
+                Ok(vec!["192.0.2.10/32".into(), "2001:db8::1/128".into()])
+            })
+            .unwrap();
+        assert_eq!(calls, vec![("example.com".to_string(), 1)]);
+        assert_eq!(
+            allowed,
+            Some(vec![
+                "192.0.2.0/24".into(),
+                "192.0.2.10/32".into(),
+                "2001:db8::1/128".into()
+            ])
+        );
+        assert_eq!(apply_dns, Some(false));
+
+        // Resolver errors are surfaced without the domain name.
+        let err = connect_options_with_resolver(&split, None, false, |_, index| {
+            Err(resolution_error(index))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind, ServiceErrorKind::DomainResolution);
+        assert_eq!(err.code(), "domain_resolution_failed");
+        assert_eq!(err.exit_code(), 1);
+        assert!(!err.message.contains("example.com"));
+    }
+
+    #[test]
     fn set_split_normalizes_dedupes_and_rejects_empty() {
         let mut prefs = Prefs::default();
         set_split(
@@ -598,16 +745,25 @@ mod tests {
                     "192.0.2.7/32".into(),
                     "2001:db8::/32".into(),
                 ],
+                domains: vec!["Example.COM".into(), "example.com".into()],
             },
         )
         .unwrap();
         assert_eq!(
             prefs.split,
             SplitPrefs::Custom {
-                cidrs: vec!["192.0.2.7/32".into(), "2001:db8::/32".into()]
+                cidrs: vec!["192.0.2.7/32".into(), "2001:db8::/32".into()],
+                domains: vec!["example.com".into()],
             }
         );
-        assert!(set_split(&mut prefs, SplitPrefs::Custom { cidrs: vec![] }).is_err());
+        assert!(set_split(
+            &mut prefs,
+            SplitPrefs::Custom {
+                cidrs: vec![],
+                domains: vec![],
+            }
+        )
+        .is_err());
         set_split(&mut prefs, SplitPrefs::Full).unwrap();
         assert_eq!(prefs.split, SplitPrefs::Full);
     }
@@ -640,9 +796,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("amnezia-service-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("split.txt");
-        fs::write(&path, "# comment\n192.0.2.7\n2001:db8::/32\n192.0.2.7\n").unwrap();
+        fs::write(
+            &path,
+            "# comment\n192.0.2.7\n2001:db8::/32\n192.0.2.7\nTelemost.Yandex.RU\ntelemost.yandex.ru\n",
+        )
+        .unwrap();
         let list = read_split_file(&path).unwrap();
-        assert_eq!(list, vec!["192.0.2.7/32", "2001:db8::/32"]);
+        assert_eq!(
+            list,
+            SplitPrefs::Custom {
+                cidrs: vec!["192.0.2.7/32".into(), "2001:db8::/32".into()],
+                domains: vec!["telemost.yandex.ru".into()],
+            }
+        );
         fs::write(&path, "# only comments\n\n").unwrap();
         assert!(read_split_file(&path).is_err());
         let _ = fs::remove_dir_all(&dir);
