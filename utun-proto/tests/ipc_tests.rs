@@ -147,24 +147,31 @@ fn decode_config_b64_secret_zeroizes_and_redacts() {
 #[test]
 fn request_connect_with_options_emits_expected_json() {
     let ips = vec!["10.0.0.0/8".to_string(), "2001:db8::/32".to_string()];
-    let with_opts = request_connect_with_options("AA==", Some(&ips), Some(false));
+    let with_opts = request_connect_with_options("AA==", Some(&ips), None, Some(false));
     assert_eq!(with_opts["op"], "connect");
     assert_eq!(with_opts["config_b64"], "AA==");
     assert_eq!(with_opts["allowed_ips"][0], "10.0.0.0/8");
     assert_eq!(with_opts["allowed_ips"][1], "2001:db8::/32");
     assert_eq!(with_opts["apply_dns"], false);
     let parsed: Request = serde_json::from_value(with_opts).expect("roundtrip");
-    assert_eq!(parsed.allowed_ips, Some(ips));
+    assert_eq!(parsed.allowed_ips, Some(ips.clone()));
     assert_eq!(parsed.apply_dns, Some(false));
 
-    let minimal = request_connect_with_options("AA==", None, None);
+    let minimal = request_connect_with_options("AA==", None, None, None);
     assert!(minimal.get("allowed_ips").is_none());
     assert!(minimal.get("apply_dns").is_none());
     let parsed_min: Request = serde_json::from_value(minimal).expect("roundtrip minimal");
     assert_eq!(parsed_min.allowed_ips, None);
     assert_eq!(parsed_min.apply_dns, None);
 
-    let dns_only = request_connect_with_options("AA==", None, Some(true));
+    let dns_only = request_connect_with_options("AA==", None, None, Some(true));
     assert!(dns_only.get("allowed_ips").is_none());
     assert_eq!(dns_only["apply_dns"], true);
+
+    let with_exclude = request_connect_with_options("AA==", None, Some(&ips), None);
+    assert_eq!(with_exclude["exclude_ips"][0], "10.0.0.0/8");
+    assert!(with_exclude.get("allowed_ips").is_none());
+    let parsed_ex: Request = serde_json::from_value(with_exclude).expect("roundtrip exclude");
+    assert_eq!(parsed_ex.exclude_ips, Some(ips));
+    assert_eq!(parsed_ex.allowed_ips, None);
 }

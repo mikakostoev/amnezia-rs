@@ -542,10 +542,6 @@ pub fn get_default_route_for(family: IpFamily) -> io::Result<DefaultRoute> {
 /// IPv6 gateway always carries its interface as scope; `gateway=None`
 /// encodes the `link#N` case (route via `interface` directly).
 fn build_endpoint_host_route(endpoint: IpAddr, default: &DefaultRoute) -> io::Result<PlannedRoute> {
-    validate_system_ifname(&default.interface)?;
-    if let Some(scope) = &default.gateway_scope {
-        validate_system_ifname(scope)?;
-    }
     if endpoint.is_ipv6() {
         if let IpAddr::V6(v6) = endpoint {
             if is_link_local_v6(v6) {
@@ -556,15 +552,38 @@ fn build_endpoint_host_route(endpoint: IpAddr, default: &DefaultRoute) -> io::Re
             }
         }
     }
+    let (gateway, gateway_scope) = default_gateway(default, endpoint)?;
+    Ok(PlannedRoute {
+        destination: endpoint,
+        prefix: if endpoint.is_ipv4() { 32 } else { 128 },
+        gateway,
+        gateway_scope,
+        interface: default.interface.clone(),
+        host: true,
+    })
+}
+
+/// Resolve `(gateway, gateway_scope)` for a route via the original
+/// default route. A link-local IPv6 gateway always carries its interface
+/// as scope; `gateway=None` encodes the `link#N` case (route via
+/// `interface` directly).
+fn default_gateway(
+    default: &DefaultRoute,
+    destination: IpAddr,
+) -> io::Result<(Option<IpAddr>, Option<String>)> {
+    validate_system_ifname(&default.interface)?;
+    if let Some(scope) = &default.gateway_scope {
+        validate_system_ifname(scope)?;
+    }
     if let Some(gw) = default.gateway {
-        if gw.is_ipv6() != endpoint.is_ipv6() {
+        if gw.is_ipv6() != destination.is_ipv6() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "default route gateway family mismatch",
             ));
         }
     }
-    let (gateway, gateway_scope) = match default.gateway {
+    Ok(match default.gateway {
         Some(gw) => {
             let scope = if let Some(scope) = &default.gateway_scope {
                 Some(scope.clone())
@@ -576,14 +595,22 @@ fn build_endpoint_host_route(endpoint: IpAddr, default: &DefaultRoute) -> io::Re
             (Some(gw), scope)
         }
         None => (None, None),
-    };
+    })
+}
+
+/// Build a split-exclusion route: the CIDR bypasses the tunnel via the
+/// original default route. Host prefixes render as `-host` routes so the
+/// argv fallback matches the endpoint-bypass shape.
+fn build_exclude_route(cidr: &Cidr, default: &DefaultRoute) -> io::Result<PlannedRoute> {
+    let (gateway, gateway_scope) = default_gateway(default, cidr.address)?;
+    let max_prefix = if cidr.address.is_ipv4() { 32 } else { 128 };
     Ok(PlannedRoute {
-        destination: endpoint,
-        prefix: if endpoint.is_ipv4() { 32 } else { 128 },
+        destination: cidr.address,
+        prefix: cidr.prefix,
         gateway,
         gateway_scope,
         interface: default.interface.clone(),
-        host: true,
+        host: cidr.prefix == max_prefix,
     })
 }
 
@@ -716,8 +743,19 @@ fn route_argv(route: &PlannedRoute, add: bool) -> Vec<String> {
     } else {
         v.push("-net".to_string());
         v.push(format!("{}/{}", route.destination, route.prefix));
-        v.push("-interface".to_string());
-        v.push(route.interface.clone());
+        match &route.gateway {
+            Some(gw) => {
+                v.push("-gateway".to_string());
+                v.push(match &route.gateway_scope {
+                    Some(scope) => format!("{gw}%{scope}"),
+                    None => gw.to_string(),
+                });
+            }
+            None => {
+                v.push("-interface".to_string());
+                v.push(route.interface.clone());
+            }
+        }
     }
     v
 }
@@ -1020,17 +1058,44 @@ impl NetCleanupPlan {
     }
 }
 
+/// Split-exclusion inputs for [`build_cleanup_plan`]: CIDRs that bypass
+/// the tunnel via the original default gateway, plus the per-family
+/// default routes to send them through (`None` skips that family).
+#[derive(Debug, Clone, Copy)]
+pub struct ExcludeRoutes<'a> {
+    pub ips: &'a [Cidr],
+    pub default_v4: Option<&'a DefaultRoute>,
+    pub default_v6: Option<&'a DefaultRoute>,
+}
+
+impl ExcludeRoutes<'_> {
+    /// No exclusions.
+    pub fn none() -> Self {
+        Self {
+            ips: &[],
+            default_v4: None,
+            default_v6: None,
+        }
+    }
+}
+
 /// Build the full route+DNS cleanup plan from pre-resolved inputs.
 ///
 /// Pure: performs no exec, no ioctl, no mutation. `endpoint` and
 /// `allowed_ips` are ignored when `endpoint` is `None` (skip-routes mode).
 /// Route order matches apply order: endpoint bypass first, then CIDR
-/// routes (with `/0` expanded to `/1` halves) in config order.
+/// routes (with `/0` expanded to `/1` halves) in config order, then
+/// split-exclusion routes via the original default gateways (a `None`
+/// per-family default skips that family's exclusions). An exclusion is
+/// skipped when an equally specific route is already planned (endpoint
+/// bypass, tunnel `/1` halves, or an earlier exclusion), so applying
+/// the plan never hits a duplicate-destination error.
 pub fn build_cleanup_plan(
     ifname: &str,
     endpoint: Option<IpAddr>,
     endpoint_default: Option<&DefaultRoute>,
     allowed_ips: &[Cidr],
+    exclude: &ExcludeRoutes<'_>,
     dns: Option<DnsCleanupPlan>,
 ) -> io::Result<NetCleanupPlan> {
     validate_ifname(ifname)?;
@@ -1045,6 +1110,26 @@ pub fn build_cleanup_plan(
         for cidr in allowed_ips {
             for route_cidr in expanded_cidrs(cidr) {
                 routes.push(build_cidr_route(&route_cidr, ifname)?);
+            }
+        }
+        let mut planned: Vec<(IpAddr, u8)> =
+            routes.iter().map(|r| (r.destination, r.prefix)).collect();
+        for cidr in exclude.ips {
+            for route_cidr in expanded_cidrs(cidr) {
+                if planned.contains(&(route_cidr.address, route_cidr.prefix)) {
+                    continue;
+                }
+                let default = if route_cidr.address.is_ipv6() {
+                    exclude.default_v6
+                } else {
+                    exclude.default_v4
+                };
+                let Some(default) = default else {
+                    continue;
+                };
+                let route = build_exclude_route(&route_cidr, default)?;
+                planned.push((route.destination, route.prefix));
+                routes.push(route);
             }
         }
     }
@@ -1140,7 +1225,7 @@ pub fn configure(
     skip_routes: bool,
     skip_dns: bool,
 ) -> io::Result<NetCleanup> {
-    configure_with_journal(ifname, iface, peers, skip_routes, skip_dns, |_| Ok(()))
+    configure_with_journal(ifname, iface, peers, &[], skip_routes, skip_dns, |_| Ok(()))
         .map_err(|ce| ce.error)
 }
 
@@ -1165,6 +1250,7 @@ pub fn configure_with_journal<F>(
     ifname: &str,
     iface: &InterfaceConfig,
     peers: &[PeerConfig],
+    exclude_ips: &[Cidr],
     skip_routes: bool,
     skip_dns: bool,
     mut before_apply: F,
@@ -1247,11 +1333,43 @@ where
     } else {
         &peers[0].allowed_ips
     };
+    // Split-exclusion defaults: resolved read-only per family present in
+    // the list. Best-effort — a family without a default route simply
+    // contributes no bypass routes (the tunnel remains usable), mirroring
+    // machines with no IPv6 default rather than failing the connect.
+    let (exclude_default_v4, exclude_default_v6) = if skip_routes || exclude_ips.is_empty() {
+        (None, None)
+    } else {
+        let v4 = if exclude_ips.iter().any(|c| c.address.is_ipv4()) {
+            if endpoint_family == Some(IpFamily::V4) {
+                endpoint_default.clone()
+            } else {
+                get_default_route_for(IpFamily::V4).ok()
+            }
+        } else {
+            None
+        };
+        let v6 = if exclude_ips.iter().any(|c| c.address.is_ipv6()) {
+            if endpoint_family == Some(IpFamily::V6) {
+                endpoint_default.clone()
+            } else {
+                get_default_route_for(IpFamily::V6).ok()
+            }
+        } else {
+            None
+        };
+        (v4, v6)
+    };
     let plan = build_cleanup_plan(
         ifname,
         endpoint.map(|ep| ep.ip()),
         endpoint_default.as_ref(),
         allowed_ips,
+        &ExcludeRoutes {
+            ips: if skip_routes { &[] } else { exclude_ips },
+            default_v4: exclude_default_v4.as_ref(),
+            default_v6: exclude_default_v6.as_ref(),
+        },
         dns_plan,
     )?;
 
@@ -1633,6 +1751,80 @@ mod tests {
         let route = build_cidr_route(&v4, "utun4").unwrap();
         assert!(!route_add_argv(&route).contains(&"-inet6".to_string()));
         assert!(!route_delete_argv(&route).contains(&"-inet6".to_string()));
+    }
+
+    #[test]
+    fn exclude_routes_bypass_via_default_gateway() {
+        let default = default_route(Some("192.0.2.1"), None, "en0");
+        let allowed = vec![Cidr::try_from_string("0.0.0.0/0").unwrap()];
+        let exclude = vec![
+            Cidr::try_from_string("198.51.100.99/32").unwrap(),
+            Cidr::try_from_string("203.0.113.0/24").unwrap(),
+            // Same host as the endpoint bypass: must be de-duplicated.
+            Cidr::try_from_string("198.51.100.7/32").unwrap(),
+            // /0 expands to /1 halves already planned for the tunnel.
+            Cidr::try_from_string("0.0.0.0/0").unwrap(),
+            // No IPv6 default supplied: skipped, not an error.
+            Cidr::try_from_string("2001:db8::5/128").unwrap(),
+        ];
+        let plan = build_cleanup_plan(
+            "utun4",
+            Some("198.51.100.7".parse().unwrap()),
+            Some(&default),
+            &allowed,
+            &ExcludeRoutes {
+                ips: &exclude,
+                default_v4: Some(&default),
+                default_v6: None,
+            },
+            None,
+        )
+        .unwrap();
+        // endpoint + two /1 halves + two exclusions.
+        assert_eq!(plan.routes.len(), 5);
+        let host_exclude = &plan.routes[3];
+        assert_eq!(
+            host_exclude.destination,
+            "198.51.100.99".parse::<IpAddr>().unwrap()
+        );
+        assert!(host_exclude.host);
+        assert_eq!(host_exclude.gateway, Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(host_exclude.interface, "en0");
+        assert_eq!(
+            route_add_argv(host_exclude),
+            strings(&[
+                "-n",
+                "add",
+                "-host",
+                "198.51.100.99",
+                "-gateway",
+                "192.0.2.1"
+            ])
+        );
+        let net_exclude = &plan.routes[4];
+        assert!(!net_exclude.host);
+        assert_eq!(
+            route_add_argv(net_exclude),
+            strings(&[
+                "-n",
+                "add",
+                "-net",
+                "203.0.113.0/24",
+                "-gateway",
+                "192.0.2.1"
+            ])
+        );
+        assert_eq!(
+            route_delete_argv(net_exclude),
+            strings(&[
+                "-n",
+                "delete",
+                "-net",
+                "203.0.113.0/24",
+                "-gateway",
+                "192.0.2.1"
+            ])
+        );
     }
 
     #[test]

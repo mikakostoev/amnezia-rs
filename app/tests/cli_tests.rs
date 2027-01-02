@@ -222,7 +222,7 @@ fn profile_list_and_split_show_are_read_only_json() {
     assert_eq!(out.status.code(), Some(0));
     let v = stdout_json(&out);
     let mode = v["split"]["mode"].as_str().expect("split mode");
-    assert!(mode == "full" || mode == "custom");
+    assert!(mode == "full" || mode == "custom" || mode == "exclude");
 }
 
 #[test]
@@ -277,6 +277,59 @@ fn split_custom_accepts_domains_and_reports_json() {
         json!(["telemost.yandex.ru", "example.com"])
     );
 
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn split_exclude_accepts_domains_and_reports_json() {
+    let home = std::env::temp_dir().join(format!(
+        "amnezia-cli-exclude-home-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&home).unwrap();
+    let list = std::env::temp_dir().join(format!(
+        "amnezia-cli-exclude-list-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::write(&list, "# bypass\n192.0.2.0/24\nexample.com\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_amnezia"))
+        .env("HOME", &home)
+        .args(["--json", "split", "exclude", "--file"])
+        .arg(&list)
+        .output()
+        .expect("run amnezia binary");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = stdout_json(&out);
+    assert_eq!(v["ok"], json!(true));
+    assert_eq!(v["command"], "split_exclude");
+    assert_eq!(v["split"]["mode"], "exclude");
+    assert_eq!(v["split"]["cidrs"], json!(["192.0.2.0/24"]));
+    assert_eq!(v["split"]["domains"], json!(["example.com"]));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_amnezia"))
+        .env("HOME", &home)
+        .args(["--json", "split", "show"])
+        .output()
+        .expect("run amnezia binary");
+    assert_eq!(out.status.code(), Some(0));
+    let v = stdout_json(&out);
+    assert_eq!(v["split"]["mode"], "exclude");
+    assert_eq!(v["split"]["domains"], json!(["example.com"]));
+
+    let _ = fs::remove_file(&list);
     let _ = fs::remove_dir_all(&home);
 }
 

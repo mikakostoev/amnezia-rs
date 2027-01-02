@@ -156,6 +156,7 @@ struct Ivars {
     remove_profile_item: RefCell<Option<RetainedItem>>,
     split_full: RefCell<Option<RetainedItem>>,
     split_custom: RefCell<Option<RetainedItem>>,
+    split_exclude: RefCell<Option<RetainedItem>>,
     tx: RefCell<Option<Sender<Event>>>,
     rx: RefCell<Option<Receiver<Event>>>,
     stop: Arc<AtomicBool>,
@@ -173,6 +174,7 @@ struct Ivars {
     last_toggle: RefCell<String>,
     last_full: RefCell<Option<bool>>,
     last_custom: RefCell<Option<bool>>,
+    last_exclude: RefCell<Option<bool>>,
     last_can_remove: RefCell<Option<bool>>,
     last_selected_idx: RefCell<Option<i64>>,
     ctrl_tx: RefCell<Option<Sender<ControlCmd>>>,
@@ -273,6 +275,40 @@ define_class!(
                         }
                     }
                     Err(e) => state.set_error(e.message),
+                }
+            });
+        }
+
+        #[unsafe(method(splitExcludeAction:))]
+        fn split_exclude_action(&self, _sender: Option<&AnyObject>) {
+            self.run(|| {
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Address/domain list (.txt)", &["txt"])
+                    .set_title("Exclude list file - one IP/CIDR or domain per line")
+                    .pick_file()
+                else {
+                    return;
+                };
+                match service::read_split_file_exclude(&path) {
+                    Ok(split) => {
+                        let mut state = self.ivars().state.borrow_mut();
+                        let active = is_tunnel_active(&state);
+                        state.clear_notice();
+                        let result = service::set_split(&mut state.prefs, split)
+                            .and_then(|()| service::save_prefs(&state.prefs));
+                        match result {
+                            Ok(()) => {
+                                if active {
+                                    state.set_info("Reconnect to apply split settings");
+                                }
+                            }
+                            Err(e) => state.set_error(e.message),
+                        }
+                    }
+                    Err(e) => {
+                        let mut state = self.ivars().state.borrow_mut();
+                        state.set_error(e.message);
+                    }
                 }
             });
         }
@@ -675,7 +711,7 @@ impl Controller {
     }
 
     fn refresh_ui(&self) {
-        let (icon, line, toggle_title, full_on, custom_on, selected_idx, can_remove) = {
+        let (icon, line, toggle_title, full_on, custom_on, exclude_on, selected_idx, can_remove) = {
             let mut state = self.ivars().state.borrow_mut();
             state.prune_notice();
             let icon = icon_for(&state);
@@ -685,9 +721,10 @@ impl Controller {
             } else {
                 "Connect"
             };
-            let (full_on, custom_on) = match &state.prefs.split {
-                SplitPrefs::Full => (true, false),
-                SplitPrefs::Custom { .. } => (false, true),
+            let (full_on, custom_on, exclude_on) = match &state.prefs.split {
+                SplitPrefs::Full => (true, false, false),
+                SplitPrefs::Custom { .. } => (false, true, false),
+                SplitPrefs::Exclude { .. } => (false, false, true),
             };
             let selected_idx = state
                 .prefs
@@ -700,6 +737,7 @@ impl Controller {
                 toggle_title,
                 full_on,
                 custom_on,
+                exclude_on,
                 selected_idx,
                 state.prefs.selected.is_some(),
             )
@@ -740,6 +778,12 @@ impl Controller {
                 item.setState(if custom_on { 1 } else { 0 });
             }
             ivars.last_custom.replace(Some(custom_on));
+        }
+        if *ivars.last_exclude.borrow() != Some(exclude_on) {
+            if let Some(item) = ivars.split_exclude.borrow().as_ref() {
+                item.setState(if exclude_on { 1 } else { 0 });
+            }
+            ivars.last_exclude.replace(Some(exclude_on));
         }
         if *ivars.last_can_remove.borrow() != Some(can_remove) {
             if let Some(item) = ivars.remove_profile_item.borrow().as_ref() {
@@ -836,6 +880,12 @@ fn split_label(split: &SplitPrefs) -> String {
         SplitPrefs::Custom { cidrs, domains } => {
             format!(
                 "my addresses/domains only ({})",
+                cidrs.len() + domains.len()
+            )
+        }
+        SplitPrefs::Exclude { cidrs, domains } => {
+            format!(
+                "full tunnel except my addresses/domains ({})",
                 cidrs.len() + domains.len()
             )
         }
@@ -1169,9 +1219,18 @@ fn main() {
     unsafe {
         split_custom.setTarget(Some(any_controller));
     }
+    let split_exclude = make_item(
+        mtm,
+        "Exclude my addresses/domains (from file)...",
+        Some(sel!(splitExcludeAction:)),
+    );
+    unsafe {
+        split_exclude.setTarget(Some(any_controller));
+    }
     let split_submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Split tunneling"));
     split_submenu.addItem(&split_full);
     split_submenu.addItem(&split_custom);
+    split_submenu.addItem(&split_exclude);
     let split_item = make_item(mtm, "Split tunneling", None);
     split_item.setSubmenu(Some(&split_submenu));
 
@@ -1266,6 +1325,10 @@ fn main() {
         .replace(Some(profiles_menu));
     controller.ivars().split_full.replace(Some(split_full));
     controller.ivars().split_custom.replace(Some(split_custom));
+    controller
+        .ivars()
+        .split_exclude
+        .replace(Some(split_exclude));
 
     controller.rebuild_profiles_menu();
     controller.refresh_ui();

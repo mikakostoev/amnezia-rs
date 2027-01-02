@@ -220,7 +220,7 @@ curl https://ifconfig.me
   Program); `utun` + root helper is used instead.
 - One tunnel at a time; no Gateway API, no subscription management, no
   auto-update.
-- Split tunneling is address-based only (no domain names, no per-app routing).
+- Split tunneling is address/domain-based only (no per-app routing); custom (only listed via tunnel) and exclude (full tunnel except listed) modes.
 - IPv6-only networks depend on the network's IPv6 routing/DNS and a reachable
   IPv6 endpoint; not verified live on an IPv6-only network yet.
 - Routes/DNS use fixed-argv `/sbin/route` and `/usr/sbin/networksetup` (no

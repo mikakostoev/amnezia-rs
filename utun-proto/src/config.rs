@@ -233,25 +233,35 @@ pub fn apply_allowed_ips_override(
     peers: &mut [PeerConfig],
     allowed_ips: &[String],
 ) -> Result<(), ConfigError> {
-    if allowed_ips.is_empty() {
-        return Err(ConfigError {
-            line: 0,
-            key: Some("allowed_ips".to_string()),
-            kind: ConfigErrorKind::InvalidValue,
-            detail: "allowed_ips must not be empty".to_string(),
-        });
-    }
     if peers.is_empty() {
         return Err(ConfigError::new(0, None, ConfigErrorKind::PeerCount));
     }
-    let mut parsed: Vec<Cidr> = Vec::with_capacity(allowed_ips.len());
-    for (index, entry) in allowed_ips.iter().enumerate() {
+    let parsed = parse_cidr_list(allowed_ips, "allowed_ips")?;
+    peers[0].allowed_ips = parsed;
+    Ok(())
+}
+
+/// Strictly parse an IPC CIDR list (`addr/prefix` per entry; bare IPs and
+/// surrounding whitespace are rejected). Error text names only the list
+/// key/index, never a rejected input value. Used for both `allowed_ips`
+/// and `exclude_ips`. Duplicates are preserved (callers de-duplicate).
+pub fn parse_cidr_list(list: &[String], key: &str) -> Result<Vec<Cidr>, ConfigError> {
+    if list.is_empty() {
+        return Err(ConfigError {
+            line: 0,
+            key: Some(key.to_string()),
+            kind: ConfigErrorKind::InvalidValue,
+            detail: format!("{key} must not be empty"),
+        });
+    }
+    let mut parsed: Vec<Cidr> = Vec::with_capacity(list.len());
+    for (index, entry) in list.iter().enumerate() {
         if entry.is_empty() || entry.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(ConfigError {
                 line: 0,
-                key: Some("allowed_ips".to_string()),
+                key: Some(key.to_string()),
                 kind: ConfigErrorKind::InvalidValue,
-                detail: format!("invalid allowed_ips entry at index {index}"),
+                detail: format!("invalid {key} entry at index {index}"),
             });
         }
         match Cidr::try_from_string(entry) {
@@ -260,15 +270,14 @@ pub fn apply_allowed_ips_override(
                 // Never propagate the engine message: it echoes the input.
                 return Err(ConfigError {
                     line: 0,
-                    key: Some("allowed_ips".to_string()),
+                    key: Some(key.to_string()),
                     kind: ConfigErrorKind::InvalidValue,
-                    detail: format!("invalid allowed_ips entry at index {index}"),
+                    detail: format!("invalid {key} entry at index {index}"),
                 });
             }
         }
     }
-    peers[0].allowed_ips = parsed;
-    Ok(())
+    Ok(parsed)
 }
 
 impl ValidatedConfig {
