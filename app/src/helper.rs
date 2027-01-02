@@ -15,6 +15,9 @@ use std::time::Duration;
 pub const SOCKET_PATH: &str = "/var/run/amneziars-helper.sock";
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Timeout for slow one-shot operations (connect/disconnect) whose helper
+/// side runs route/DNS commands synchronously before replying.
+pub const SLOW_TIMEOUT: Duration = Duration::from_secs(20);
 const HELPER_BINARY_PATH: &str = "/usr/local/libexec/amneziars-helper";
 const HELPER_PLIST_PATH: &str = "/Library/LaunchDaemons/dev.amneziars.helper.plist";
 /// connect/disconnect can take longer: the helper runs route/DNS commands
@@ -59,6 +62,50 @@ impl HelperStatus {
             connect_ms: 0,
             route_exec_ms: 0,
         }
+    }
+}
+
+/// Rich transport result for one-shot CLI calls: keeps the helper's stable
+/// machine-readable error `code` (when present) so automation can branch
+/// without matching human-readable message text.
+#[derive(Debug, Clone)]
+pub enum CallError {
+    /// Socket missing/refused: helper not installed or not running.
+    Unavailable,
+    /// Transport/protocol failure (already sanitized, no secrets).
+    Io(String),
+    /// Helper answered `ok:false`.
+    Helper {
+        message: String,
+        code: Option<String>,
+    },
+}
+
+/// Parse a helper `status`/`stats` response value into [`HelperStatus`].
+/// Missing fields fall back to disconnected defaults (older helpers).
+pub fn parse_status_value(value: &Value) -> HelperStatus {
+    HelperStatus {
+        state: value
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("disconnected")
+            .to_string(),
+        rx_bytes: value.get("rx_bytes").and_then(Value::as_u64).unwrap_or(0),
+        tx_bytes: value.get("tx_bytes").and_then(Value::as_u64).unwrap_or(0),
+        handshake_age_s: value
+            .get("handshake_age_s")
+            .and_then(Value::as_i64)
+            .unwrap_or(-1),
+        rx_dropped: value.get("rx_dropped").and_then(Value::as_u64).unwrap_or(0),
+        eagain_retries: value
+            .get("eagain_retries")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        connect_ms: value.get("connect_ms").and_then(Value::as_u64).unwrap_or(0),
+        route_exec_ms: value
+            .get("route_exec_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     }
 }
 
@@ -279,29 +326,72 @@ pub fn ping() -> Result<(), HelperError> {
 
 pub fn status() -> Result<HelperStatus, HelperError> {
     let value = request(&json!({ "op": "status" }))?;
-    Ok(HelperStatus {
-        state: value
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("disconnected")
-            .to_string(),
-        rx_bytes: value.get("rx_bytes").and_then(Value::as_u64).unwrap_or(0),
-        tx_bytes: value.get("tx_bytes").and_then(Value::as_u64).unwrap_or(0),
-        handshake_age_s: value
-            .get("handshake_age_s")
-            .and_then(Value::as_i64)
-            .unwrap_or(-1),
-        rx_dropped: value.get("rx_dropped").and_then(Value::as_u64).unwrap_or(0),
-        eagain_retries: value
-            .get("eagain_retries")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        connect_ms: value.get("connect_ms").and_then(Value::as_u64).unwrap_or(0),
-        route_exec_ms: value
-            .get("route_exec_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    })
+    Ok(parse_status_value(&value))
+}
+
+/// One-shot request/response exchange on a caller-chosen socket (CLI).
+/// Never retried: a timed-out connect may already be applying routes
+/// helper-side, so callers must observe exactly one attempt. The
+/// serialized request line (which can carry the base64 config) is wiped
+/// by `write_json_line` on every path.
+pub fn call_once(socket: &Path, req: &Value, timeout: Duration) -> Result<Value, CallError> {
+    let mut stream = UnixStream::connect(socket).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => CallError::Unavailable,
+        _ => CallError::Io(sanitize_text(&format!("helper IPC error: {e}"))),
+    })?;
+    apply_timeouts(&stream, timeout)?;
+    let Ok(mut reader_stream) = stream.try_clone() else {
+        return Err(CallError::Io(
+            "helper IPC error: clone stream failed".to_string(),
+        ));
+    };
+    utun_proto::ipc::write_json_line(&mut stream, req)
+        .map_err(|e| CallError::Io(sanitize_text(&format!("helper IPC error: {e}"))))?;
+    let mut reader = BufReader::new(&mut reader_stream);
+    let response = utun_proto::ipc::read_json_line(&mut reader)
+        .map_err(|e| CallError::Io(sanitize_text(&format!("helper IPC error: {e}"))))?;
+    let value = response
+        .ok_or_else(|| CallError::Io("helper closed connection without a response".to_string()))?;
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        Ok(value)
+    } else {
+        Err(CallError::Helper {
+            message: sanitize_text(
+                value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("helper error"),
+            ),
+            code: value.get("code").and_then(Value::as_str).map(sanitize_text),
+        })
+    }
+}
+
+fn apply_timeouts(stream: &UnixStream, timeout: Duration) -> Result<(), CallError> {
+    stream
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| stream.set_write_timeout(Some(timeout)))
+        .map_err(|e| CallError::Io(sanitize_text(&format!("helper IPC error: {e}"))))
+}
+
+pub fn ping_at(socket: &Path, timeout: Duration) -> Result<(), CallError> {
+    call_once(socket, &json!({ "op": "ping" }), timeout).map(|_| ())
+}
+
+pub fn status_at(socket: &Path, timeout: Duration) -> Result<HelperStatus, CallError> {
+    let value = call_once(socket, &json!({ "op": "status" }), timeout)?;
+    Ok(parse_status_value(&value))
+}
+
+pub fn disconnect_at(socket: &Path, timeout: Duration) -> Result<(), CallError> {
+    call_once(socket, &json!({ "op": "disconnect" }), timeout).map(|_| ())
+}
+
+/// Connect via one-shot call. `req` must be built with
+/// `utun_proto::ipc::request_connect_with_options` (or equivalent) so the
+/// optional `allowed_ips`/`apply_dns` fields ride along.
+pub fn connect_at(socket: &Path, req: &Value, timeout: Duration) -> Result<Value, CallError> {
+    call_once(socket, req, timeout)
 }
 
 pub fn disconnect() -> Result<(), HelperError> {

@@ -803,7 +803,7 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
         if guard.state != TunnelState::Disconnected {
             // During wake reconnect state is Connecting: reject new connects.
             valid.zeroize_keys();
-            return ipc::error("tunnel is already active");
+            return ipc::error_code("tunnel is already active", "tunnel_active");
         }
         guard.generation = guard.generation.wrapping_add(1);
         guard.state = TunnelState::Connecting;
@@ -819,7 +819,7 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
             drop(guard);
             drop(net_guard);
             valid.zeroize_keys();
-            return ipc::error("connect canceled by disconnect");
+            return ipc::error_code("connect canceled by disconnect", "connect_canceled");
         }
     }
     match start_tunnel(valid, apply_dns, false) {
@@ -833,7 +833,7 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
                 drop(net_guard);
                 drop(secret);
                 eprintln!("helper: connect superseded by disconnect; tunnel torn down");
-                return ipc::error("connect canceled by disconnect");
+                return ipc::error_code("connect canceled by disconnect", "connect_canceled");
             }
             let iface = tunnel.iface.clone();
             guard.iface = Some(iface.clone());

@@ -25,6 +25,10 @@ Not affiliated with or endorsed by AmneziaVPN.
   macOS Keychain.
 - Connect / Disconnect from the menu bar with live status, handshake state and
   RX/TX traffic counters.
+- Full CLI (`amnezia`, see [docs/CLI.md](docs/CLI.md)): the canonical,
+  automation-ready interface — every feature, `--json` output, stable error
+  codes and exit codes; built for humans and AI agents alike. The menu bar
+  is a thin frontend over the same code.
 - Split tunneling: full tunnel from config, or only your own IPv4/IPv6 address
   list from a `.txt` file (one IP or `IP/prefix` per line).
 - IPv4 and IPv6 endpoints, addresses, routes and DNS.
@@ -102,6 +106,28 @@ cd amnezia-rs
 Profiles are stored in Keychain service `dev.amneziars.menubar.profiles.v2`;
 non-secret preferences live in
 `~/Library/Application Support/AmneziaRust/prefs.json`.
+
+## CLI (canonical interface)
+
+Everything is available from the terminal via the `amnezia` binary shipped
+inside the app bundle (`AmneziaRust.app/Contents/MacOS/amnezia`; symlink it
+into your `PATH` for convenience). Full reference: [docs/CLI.md](docs/CLI.md).
+
+```bash
+amnezia profile add --file ~/vpn.conf   # validate + import + select
+amnezia connect                          # connect selected profile
+amnezia --json status | jq '{state, iface}'
+amnezia --json check ~/vpn.conf          # validate without connecting
+amnezia split custom --cidr 10.0.0.0/8
+amnezia doctor                           # aggregated diagnostics
+amnezia helper status
+```
+
+Automation contract: `--json` prints exactly one JSON object;
+exit codes are `0` ok · `1` failed · `2` usage · `3` helper unavailable ·
+`4` invalid input; errors never contain secret material. Passing any
+argument to the menu-bar binary delegates to the same CLI
+(`amnezia-menubar check file.conf` still works).
 
 ### Verify the tunnel
 
@@ -228,6 +254,7 @@ bash scripts/check_no_secrets.sh
 
 ## Documentation
 
+- [docs/CLI.md](docs/CLI.md) — CLI reference: commands, JSON contract, exit codes, agent recipes
 - [docs/MENUBAR.md](docs/MENUBAR.md) — app usage and behavior
 - [docs/UTUN_PROTO.md](docs/UTUN_PROTO.md) — helper protocol and security model
 - [docs/ARCHITECTURE_UTUN_REPORT.md](docs/ARCHITECTURE_UTUN_REPORT.md) — architecture and verification

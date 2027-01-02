@@ -121,6 +121,25 @@ curl --noproxy '*' https://ifconfig.me
 curl https://ifconfig.me
 ```
 
+## CLI (interfaz principal)
+
+Todo está disponible desde la terminal con el binario `amnezia` dentro del
+bundle (`AmneziaRust.app/Contents/MacOS/amnezia`). La barra de menú es un
+frontend fino sobre el mismo código (arquitectura CLI-first). Referencia
+completa (inglés): [docs/CLI.md](docs/CLI.md).
+
+```bash
+amnezia profile add --file ~/vpn.conf
+amnezia connect
+amnezia --json status | jq '{state, iface}'
+amnezia --json check ~/vpn.conf
+amnezia doctor
+```
+
+Contrato de automatización: `--json` imprime exactamente un objeto JSON;
+códigos de salida: `0` ok · `1` fallo · `2` uso · `3` helper no disponible ·
+`4` entrada inválida. Los errores nunca contienen material secreto.
+
 ## Cómo funciona
 
 ```text

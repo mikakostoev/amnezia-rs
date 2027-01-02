@@ -115,6 +115,24 @@ curl --noproxy '*' https://ifconfig.me
 curl https://ifconfig.me
 ```
 
+## CLI（主要界面）
+
+全部功能都可通过应用包内的 `amnezia` 二进制在终端中完成
+（`AmneziaRust.app/Contents/MacOS/amnezia`）。菜单栏只是同一代码的薄前端
+（CLI-first 架构）。完整参考（英文）：[docs/CLI.md](docs/CLI.md)。
+
+```bash
+amnezia profile add --file ~/vpn.conf
+amnezia connect
+amnezia --json status | jq '{state, iface}'
+amnezia --json check ~/vpn.conf
+amnezia doctor
+```
+
+自动化约定：`--json` 输出恰好一个 JSON 对象；退出码：`0` 成功 ·
+`1` 失败 · `2` 用法错误 · `3` helper 不可用 · `4` 输入无效。
+错误信息绝不包含秘密材料。
+
 ## 工作原理
 
 ```text
