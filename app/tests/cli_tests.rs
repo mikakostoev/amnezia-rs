@@ -226,6 +226,61 @@ fn profile_list_and_split_show_are_read_only_json() {
 }
 
 #[test]
+fn split_custom_accepts_domains_and_reports_json() {
+    let home = std::env::temp_dir().join(format!(
+        "amnezia-cli-home-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&home).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_amnezia"))
+        .env("HOME", &home)
+        .args([
+            "--json",
+            "split",
+            "custom",
+            "--cidr",
+            "192.0.2.0/24",
+            "--domain",
+            "Telemost.Yandex.RU,example.com",
+        ])
+        .output()
+        .expect("run amnezia binary");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = stdout_json(&out);
+    assert_eq!(v["ok"], json!(true));
+    assert_eq!(v["command"], "split_custom");
+    assert_eq!(v["split"]["mode"], "custom");
+    assert_eq!(v["split"]["cidrs"], json!(["192.0.2.0/24"]));
+    assert_eq!(
+        v["split"]["domains"],
+        json!(["telemost.yandex.ru", "example.com"])
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_amnezia"))
+        .env("HOME", &home)
+        .args(["--json", "split", "show"])
+        .output()
+        .expect("run amnezia binary");
+    assert_eq!(out.status.code(), Some(0));
+    let v = stdout_json(&out);
+    assert_eq!(
+        v["split"]["domains"],
+        json!(["telemost.yandex.ru", "example.com"])
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
 fn connect_profile_and_file_together_is_usage() {
     let out = run(&["--json", "connect", "work", "--file", "x.conf"]);
     assert_eq!(out.status.code(), Some(2));

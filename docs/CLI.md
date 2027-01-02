@@ -184,9 +184,19 @@ while connected succeeds and notes `tunnel_active:true`).
 ```bash
 amnezia split show
 amnezia split full
-amnezia split custom --file ~/addresses.txt   # one IP or IP/prefix per line, # comments ok
+amnezia split custom --file ~/addresses.txt   # one IP, IP/prefix or domain per line, # comments ok
 amnezia split custom --cidr 10.0.0.0/8 --cidr 192.0.2.1
+amnezia split custom --domain telemost.yandex.ru
 ```
+
+Custom entries may be IPs/CIDRs, domains, or both. Domains are stored
+normalized (lowercase ASCII) and resolved fresh on each connect to all
+returned A/AAAA addresses (`/32` and `/128`), so DNS changes are picked
+up on reconnect. Resolution is bounded (4 s per domain) and happens in
+the app before IPC; the helper still receives only CIDRs. If a domain
+cannot be resolved, connect fails with `code:"domain_resolution_failed"`
+(exit 1) without echoing the hostname. `split show --json` reports
+`split.cidrs` and `split.domains`.
 
 ### `helper status|install`
 
