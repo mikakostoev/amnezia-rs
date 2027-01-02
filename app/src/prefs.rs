@@ -81,7 +81,7 @@ pub fn normalize_cidr(input: &str) -> Result<String, String> {
     }
 }
 
-fn prefs_path() -> Option<PathBuf> {
+pub fn prefs_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(
         PathBuf::from(home)

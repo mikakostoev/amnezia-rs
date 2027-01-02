@@ -71,6 +71,9 @@ APP="AmneziaRust.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/amnezia-menubar "$APP/Contents/MacOS/amnezia-menubar"
+# Canonical CLI-first binary (docs/CLI.md); same library, no engine.
+cp target/release/amnezia "$APP/Contents/MacOS/amnezia"
+chmod 0755 "$APP/Contents/MacOS/amnezia"
 # H3: ship the installer inputs INSIDE the signed bundle instead of
 # running a script from the user-writable repo tree at ~/Applications.
 cp scripts/install-helper.sh "$APP/Contents/Resources/install-helper.sh"
@@ -126,6 +129,9 @@ fi
 # Sign the nested helper binary explicitly; the script/plist resources
 # are sealed by the app bundle signature below.
 sign_code "$APP/Contents/Resources/utun-helper"
+# The CLI binary lives in MacOS/ alongside the menu bar app; sign it
+# explicitly so it is valid standalone (e.g. symlinked into PATH).
+sign_code "$APP/Contents/MacOS/amnezia"
 
 sign_code "$APP"
 codesign --verify --strict "$APP"

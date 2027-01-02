@@ -3,6 +3,21 @@ name = "amnezia-menubar"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "amnezia_menubar"
+path = "src/lib.rs"
+
+# Canonical CLI-first interface: `amnezia` (see src/cli.rs). The menu bar
+# binary delegates any command-line arguments to the same CLI entry point
+# and only runs the GUI when launched without arguments.
+[[bin]]
+name = "amnezia-menubar"
+path = "src/main.rs"
+
+[[bin]]
+name = "amnezia"
+path = "src/bin/amnezia.rs"
+
 [dependencies]
 utun-proto = { path = "../utun-proto" }
 rfd = "0.18"

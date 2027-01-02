@@ -106,6 +106,29 @@ cd amnezia-rs
 несекретные настройки — в
 `~/Library/Application Support/AmneziaRust/prefs.json`.
 
+## CLI (основной интерфейс)
+
+Весь функционал доступен из терминала через бинарь `amnezia` внутри бандла
+приложения (`AmneziaRust.app/Contents/MacOS/amnezia`; можно добавить
+симлинк в `PATH`). Полный справочник: [docs/CLI.md](docs/CLI.md).
+Меню-бар — тонкий фронтенд над тем же кодом (CLI-first архитектура).
+
+```bash
+amnezia profile add --file ~/vpn.conf   # проверить, импортировать, выбрать
+amnezia connect                          # подключиться к выбранному профилю
+amnezia --json status | jq '{state, iface}'
+amnezia --json check ~/vpn.conf          # проверить конфиг без подключения
+amnezia split custom --cidr 10.0.0.0/8
+amnezia doctor                           # сводная диагностика
+amnezia helper status
+```
+
+Контракт автоматизации: `--json` выводит ровно один JSON-объект; exit-коды:
+`0` — успех · `1` — ошибка операции · `2` — ошибка использования ·
+`3` — helper недоступен · `4` — невалидный ввод. Ошибки никогда не содержат
+секретных материалов. Любой аргумент у бинаря меню-бара делегируется в тот
+же CLI (`amnezia-menubar check file.conf` по-прежнему работает).
+
 ### Проверка туннеля
 
 ```bash

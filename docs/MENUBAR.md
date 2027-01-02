@@ -175,5 +175,8 @@ the routes/DNS are restored.
   ensure builds use the stable identity, not ad-hoc.
 - **Helper log** — `/var/log/amneziars-helper.log` (root-only; use `sudo tail`
   from your terminal if needed). It never contains keys or config text.
-- **CLI diagnostics** — `utun-proto/target/release/utun-ctl ping`, `status`,
-  `stats`, `connect <path>`, `disconnect`.
+- **CLI diagnostics** — prefer the canonical CLI (full reference:
+  `docs/CLI.md`): `amnezia doctor`, `amnezia --json status`,
+  `amnezia helper status`. The menu bar and the CLI share one service
+  layer, so CLI profile/split changes appear here immediately. For raw
+  IPC probing only: `utun-proto/target/release/utun-ctl ping|status|stats|connect <path>|disconnect`.
