@@ -84,7 +84,13 @@ pub fn request_slow(req: &Value) -> Result<Value, HelperError> {
 /// Connect is NOT retried automatically on IO timeout: the helper may have
 /// already received the request and be applying routes/DNS, so a blind resend
 /// could hit "tunnel is already active". The UI reconciles via status polling.
+///
+/// The cached connection is dropped first: the helper closes idle connections
+/// after 15 s, and writing a connect to that stale Unix socket fails with
+/// EPIPE. Because connect cannot be safely retried after a send, it must start
+/// from a fresh connection instead of reusing an arbitrarily idle one.
 pub fn request_connect(req: &Value) -> Result<Value, HelperError> {
+    CONN.with(|slot| *slot.borrow_mut() = None);
     request_with_timeout(req, SLOW_IO_TIMEOUT, false)
 }
 
