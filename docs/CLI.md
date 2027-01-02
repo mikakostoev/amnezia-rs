@@ -120,8 +120,9 @@ amnezia connect work --allowed-ips 10.0.0.0/8,192.0.2.1 --no-dns
   `/32` (or `/128`).
 - `--no-dns` skips DNS changes for this connection.
 - With neither flag, the persisted split mode applies: a custom split
-  sends its CIDRs and skips DNS (menu-bar parity); a full split sends
-  neither field (helper defaults).
+  sends its CIDRs and skips DNS (menu-bar parity); an exclude split
+  sends its resolved CIDRs as bypass routes and keeps the config
+  AllowedIPs; a full split sends neither field (helper defaults).
 - Connecting while a tunnel is active fails with exit 1,
   `code:"tunnel_active"`. A disconnect issued mid-connect fails the
   connect with `code:"connect_canceled"`.
@@ -176,7 +177,7 @@ amnezia profile remove lab
   they proceed offline (same as the GUI).
 - Profile contents are never printed by any command.
 
-### `split show|full|custom`
+### `split show|full|custom|exclude`
 
 Persisted split tunneling; applies on the next connect (setting it
 while connected succeeds and notes `tunnel_active:true`).
@@ -187,16 +188,33 @@ amnezia split full
 amnezia split custom --file ~/addresses.txt   # one IP, IP/prefix or domain per line, # comments ok
 amnezia split custom --cidr 10.0.0.0/8 --cidr 192.0.2.1
 amnezia split custom --domain telemost.yandex.ru
+amnezia split exclude --file ~/bypass.txt    # full tunnel except listed
+amnezia split exclude --domain 2ip.example
 ```
 
-Custom entries may be IPs/CIDRs, domains, or both. Domains are stored
-normalized (lowercase ASCII) and resolved fresh on each connect to all
-returned A/AAAA addresses (`/32` and `/128`), so DNS changes are picked
-up on reconnect. Resolution is bounded (4 s per domain) and happens in
-the app before IPC; the helper still receives only CIDRs. If a domain
-cannot be resolved, connect fails with `code:"domain_resolution_failed"`
-(exit 1) without echoing the hostname. `split show --json` reports
-`split.cidrs` and `split.domains`.
+Modes: `custom` routes **only** the listed addresses through the
+tunnel; `exclude` keeps the tunnel exactly as the config specifies
+(typically full) and routes listed addresses **outside** it via the
+original default gateway (more-specific host/network routes win over
+the tunnel routes); `full` ignores any list. Entries may be
+IPs/CIDRs, domains, or both. Domains are stored normalized
+(lowercase ASCII) and resolved fresh on each connect to all returned
+A/AAAA addresses (`/32` and `/128`), so DNS changes are picked up on
+reconnect. Resolution is bounded (4 s per domain) and happens in the
+app before IPC; the helper still receives only CIDRs. If a domain
+cannot be resolved, connect fails with
+`code:"domain_resolution_failed"` (exit 1) without echoing the
+hostname. `split show --json` reports `split.mode` plus
+`split.cidrs` and `split.domains` for list modes. An exclusion whose
+address family has no default route is skipped (the connect still
+succeeds). Explicit `--allowed-ips` on `connect` replaces the
+persisted mode entirely, including any exclusion list.
+
+Note: adding a file alone does nothing — the list must be installed
+with `split custom|exclude --file <path>` (or the menu-bar file
+picker) and takes effect on the next connect. A helper older than
+this feature rejects the `exclude_ips` IPC field; reinstall the
+helper (`helper install`) after upgrading the app.
 
 ### `helper status|install`
 

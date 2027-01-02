@@ -189,6 +189,7 @@ fn active_session_zeroizes_retained_config_and_drops() {
         apply_dns: false,
         skip_routes: true,
         allowed_ips: Some(vec!["192.0.2.0/24".to_string()]),
+        exclude_ips: None,
         profile_name: None,
     };
     let mut session = ActiveSession::new(

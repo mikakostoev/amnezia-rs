@@ -215,7 +215,7 @@ códigos de salida: `0` ok · `1` fallo · `2` uso · `3` helper no disponible �
   Program de pago); se usa `utun` + helper root.
 - Un solo túnel a la vez; sin Gateway API, gestión de suscripción ni
   autoactualización.
-- Split tunneling solo por direcciones (sin dominios ni enrutado por app).
+- Split tunneling solo por direcciones/dominios (sin enrutado por app); modos custom (solo lo listado por el túnel) y exclude (túnel completo excepto lo listado).
 - Las redes solo IPv6 dependen del enrutado/DNS IPv6 de la red y de un
   endpoint IPv6 accesible; aún no se ha verificado en vivo en una red solo IPv6.
 - Rutas/DNS mediante argv fijo `/sbin/route` y `/usr/sbin/networksetup` (sin

@@ -102,6 +102,11 @@ enum Command {
         cidrs: Vec<String>,
         domains: Vec<String>,
     },
+    SplitExclude {
+        file: Option<PathBuf>,
+        cidrs: Vec<String>,
+        domains: Vec<String>,
+    },
     HelperStatus,
     HelperInstall,
     Version,
@@ -588,7 +593,10 @@ fn parse_split(args: &[String]) -> Result<Command, Box<Failure>> {
         return Ok(Command::Help(Some("split".to_string())));
     }
     let Some(sub) = args.first() else {
-        return err_usage("split", "missing split subcommand (show|full|custom)");
+        return err_usage(
+            "split",
+            "missing split subcommand (show|full|custom|exclude)",
+        );
     };
     let rest = &args[1..];
     if wants_help(rest) {
@@ -598,67 +606,93 @@ fn parse_split(args: &[String]) -> Result<Command, Box<Failure>> {
         "show" => no_args("split_show", rest).map(|_| Command::SplitShow),
         "full" => no_args("split_full", rest).map(|_| Command::SplitFull),
         "custom" => {
-            let command = "split_custom";
-            let mut cur = Cursor::new(rest);
-            let mut file: Option<PathBuf> = None;
-            let mut cidrs: Vec<String> = Vec::new();
-            let mut domains: Vec<String> = Vec::new();
-            while !cur.at_end() {
-                if let Some(flag) = cur.flag() {
-                    match flag.as_str() {
-                        "--file" => {
-                            if file.is_some() {
-                                return err_usage(command, "duplicate --file");
-                            }
-                            file = Some(PathBuf::from(cur.value(command, "--file")?));
-                        }
-                        "--cidr" => {
-                            let raw = cur.value(command, "--cidr")?;
-                            for part in raw.split(',') {
-                                let part = part.trim();
-                                if !part.is_empty() {
-                                    cidrs.push(part.to_string());
-                                }
-                            }
-                        }
-                        "--domain" => {
-                            let raw = cur.value(command, "--domain")?;
-                            for part in raw.split(',') {
-                                let part = part.trim();
-                                if !part.is_empty() {
-                                    domains.push(part.to_string());
-                                }
-                            }
-                        }
-                        other => return err_usage(command, format!("unknown option '{other}'")),
-                    }
-                } else if cur.positional().is_some() {
-                    return err_usage(
-                        command,
-                        "split custom takes no positional arguments (use --file/--cidr/--domain)",
-                    );
-                }
-            }
-            if file.is_some() && (!cidrs.is_empty() || !domains.is_empty()) {
-                return err_usage(
-                    command,
-                    "split custom takes either --file or --cidr/--domain, not both",
-                );
-            }
-            if file.is_none() && cidrs.is_empty() && domains.is_empty() {
-                return err_usage(
-                    command,
-                    "split custom requires --file <path>, --cidr <IP[/prefix]> or --domain <name>",
-                );
-            }
+            let entries = parse_split_entries(rest, "split_custom", "split custom")?;
             Ok(Command::SplitCustom {
-                file,
-                cidrs,
-                domains,
+                file: entries.file,
+                cidrs: entries.cidrs,
+                domains: entries.domains,
+            })
+        }
+        "exclude" => {
+            let entries = parse_split_entries(rest, "split_exclude", "split exclude")?;
+            Ok(Command::SplitExclude {
+                file: entries.file,
+                cidrs: entries.cidrs,
+                domains: entries.domains,
             })
         }
         other => err_usage("split", format!("unknown split subcommand '{other}'")),
     }
+}
+
+struct SplitEntries {
+    file: Option<PathBuf>,
+    cidrs: Vec<String>,
+    domains: Vec<String>,
+}
+
+fn parse_split_entries(
+    rest: &[String],
+    command: &str,
+    label: &str,
+) -> Result<SplitEntries, Box<Failure>> {
+    let mut cur = Cursor::new(rest);
+    let mut file: Option<PathBuf> = None;
+    let mut cidrs: Vec<String> = Vec::new();
+    let mut domains: Vec<String> = Vec::new();
+    while !cur.at_end() {
+        if let Some(flag) = cur.flag() {
+            match flag.as_str() {
+                "--file" => {
+                    if file.is_some() {
+                        return err_usage(command, "duplicate --file");
+                    }
+                    file = Some(PathBuf::from(cur.value(command, "--file")?));
+                }
+                "--cidr" => {
+                    let raw = cur.value(command, "--cidr")?;
+                    for part in raw.split(',') {
+                        let part = part.trim();
+                        if !part.is_empty() {
+                            cidrs.push(part.to_string());
+                        }
+                    }
+                }
+                "--domain" => {
+                    let raw = cur.value(command, "--domain")?;
+                    for part in raw.split(',') {
+                        let part = part.trim();
+                        if !part.is_empty() {
+                            domains.push(part.to_string());
+                        }
+                    }
+                }
+                other => return err_usage(command, format!("unknown option '{other}'")),
+            }
+        } else if cur.positional().is_some() {
+            return err_usage(
+                command,
+                format!("{label} takes no positional arguments (use --file/--cidr/--domain)"),
+            );
+        }
+    }
+    if file.is_some() && (!cidrs.is_empty() || !domains.is_empty()) {
+        return err_usage(
+            command,
+            format!("{label} takes either --file or --cidr/--domain, not both"),
+        );
+    }
+    if file.is_none() && cidrs.is_empty() && domains.is_empty() {
+        return err_usage(
+            command,
+            format!("{label} requires --file <path>, --cidr <IP[/prefix]> or --domain <name>"),
+        );
+    }
+    Ok(SplitEntries {
+        file,
+        cidrs,
+        domains,
+    })
 }
 
 fn parse_helper(args: &[String]) -> Result<Command, Box<Failure>> {
@@ -692,6 +726,9 @@ fn split_json(split: &SplitPrefs) -> Value {
         SplitPrefs::Full => json!({"mode": "full"}),
         SplitPrefs::Custom { cidrs, domains } => {
             json!({"mode": "custom", "cidrs": cidrs, "domains": domains})
+        }
+        SplitPrefs::Exclude { cidrs, domains } => {
+            json!({"mode": "exclude", "cidrs": cidrs, "domains": domains})
         }
     }
 }
@@ -763,6 +800,11 @@ fn execute(opts: &GlobalOpts, command: &Command) -> CmdResult {
             cidrs,
             domains,
         } => exec_split_custom(opts, file.as_deref(), cidrs, domains),
+        Command::SplitExclude {
+            file,
+            cidrs,
+            domains,
+        } => exec_split_exclude(opts, file.as_deref(), cidrs, domains),
         Command::HelperStatus => exec_helper_status(opts),
         Command::HelperInstall => exec_helper_install(),
     }
@@ -771,21 +813,26 @@ fn execute(opts: &GlobalOpts, command: &Command) -> CmdResult {
 fn split_human(split: &SplitPrefs) -> String {
     match split {
         SplitPrefs::Full => "split: full".to_string(),
-        SplitPrefs::Custom { cidrs, domains } => {
-            let mut out = format!(
-                "split: custom ({} addresses, {} domains)",
-                cidrs.len(),
-                domains.len()
-            );
-            for cidr in cidrs {
-                out.push_str(&format!("\n{cidr}"));
-            }
-            for domain in domains {
-                out.push_str(&format!("\n{domain}"));
-            }
-            out
+        SplitPrefs::Custom { cidrs, domains } => split_list_human("split: custom", cidrs, domains),
+        SplitPrefs::Exclude { cidrs, domains } => {
+            split_list_human("split: exclude (full tunnel except listed)", cidrs, domains)
         }
     }
+}
+
+fn split_list_human(label: &str, cidrs: &[String], domains: &[String]) -> String {
+    let mut out = format!(
+        "{label} ({} addresses, {} domains)",
+        cidrs.len(),
+        domains.len()
+    );
+    for cidr in cidrs {
+        out.push_str(&format!("\n{cidr}"));
+    }
+    for domain in domains {
+        out.push_str(&format!("\n{domain}"));
+    }
+    out
 }
 
 fn status_payload(value: &Value, prefs: &Prefs) -> (Value, String) {
@@ -989,7 +1036,7 @@ fn exec_connect(
     let prefs = load_prefs();
 
     let (display_name, iface) = if let Some(path) = file {
-        let (allowed, apply_dns) =
+        let (allowed, exclude, apply_dns) =
             service::connect_options_for(&prefs.split, allowed_override, no_dns)
                 .map_err(|e| Failure::from_service("connect", e))?;
         // Validate locally first so automation gets config_invalid (exit
@@ -1008,6 +1055,7 @@ fn exec_connect(
         let result = service::connect_with_config_bytes(
             text.as_bytes(),
             allowed.as_deref(),
+            exclude.as_deref(),
             apply_dns,
             &opts.socket,
             opts.slow_timeout(),
@@ -1226,15 +1274,47 @@ fn exec_split_custom(
     cidrs: &[String],
     domains: &[String],
 ) -> CmdResult {
-    let command = "split_custom";
+    exec_split_list(opts, file, cidrs, domains, false)
+}
+
+fn exec_split_exclude(
+    opts: &GlobalOpts,
+    file: Option<&std::path::Path>,
+    cidrs: &[String],
+    domains: &[String],
+) -> CmdResult {
+    exec_split_list(opts, file, cidrs, domains, true)
+}
+
+fn exec_split_list(
+    opts: &GlobalOpts,
+    file: Option<&std::path::Path>,
+    cidrs: &[String],
+    domains: &[String],
+    exclude: bool,
+) -> CmdResult {
+    let command = if exclude {
+        "split_exclude"
+    } else {
+        "split_custom"
+    };
+    let make = |cidrs: Vec<String>, domains: Vec<String>| {
+        if exclude {
+            SplitPrefs::Exclude { cidrs, domains }
+        } else {
+            SplitPrefs::Custom { cidrs, domains }
+        }
+    };
     let split = match file {
         Some(path) => {
-            service::read_split_file(path).map_err(|e| Failure::from_service(command, e))?
+            let read = if exclude {
+                service::read_split_file_exclude(path)
+            } else {
+                service::read_split_file(path)
+            };
+            read.map_err(|e| Failure::from_service(command, e))?
         }
-        None => SplitPrefs::Custom {
-            cidrs: cidrs.to_vec(),
-            domains: domains.to_vec(),
-        },
+        None => make(cidrs.to_vec(), domains.to_vec()),
     };
     exec_split_set(opts, split, command)
 }
@@ -1266,6 +1346,13 @@ fn split_human_first_line(split: &SplitPrefs) -> String {
         SplitPrefs::Custom { cidrs, domains } => {
             format!(
                 "split set to custom ({} addresses, {} domains)",
+                cidrs.len(),
+                domains.len()
+            )
+        }
+        SplitPrefs::Exclude { cidrs, domains } => {
+            format!(
+                "split set to exclude (full tunnel except {} addresses, {} domains)",
                 cidrs.len(),
                 domains.len()
             )
@@ -1370,6 +1457,7 @@ pub fn help_text(topic: Option<&str>) -> &'static str {
         Some("split") | Some("split show") => SPLIT_HELP,
         Some("split full") => SPLIT_FULL_HELP,
         Some("split custom") => SPLIT_CUSTOM_HELP,
+        Some("split exclude") => SPLIT_EXCLUDE_HELP,
         Some("helper") | Some("helper status") => HELPER_HELP,
         Some("helper install") => HELPER_INSTALL_HELP,
         Some("version") => VERSION_HELP,
@@ -1447,7 +1535,8 @@ Targets: PROFILE name, --file config (validated locally first), or the
 selected profile when neither is given. --allowed-ips replaces the
 persisted split list for this connection; --no-dns skips DNS changes.
 With neither flag the persisted split mode applies (custom split sends
-its CIDRs and skips DNS, like the menu bar).
+its CIDRs and skips DNS, like the menu bar; exclude split keeps the
+full tunnel and bypasses its listed addresses).
 
 Exit: 0 connected · 1 helper rejected (e.g. tunnel_active) ·
 3 helper unavailable · 4 invalid config/profile";
@@ -1505,10 +1594,15 @@ Usage:
   amnezia [--json] split custom --file <path>
   amnezia [--json] split custom --cidr <IP[/prefix]> [--cidr ...]
   amnezia [--json] split custom --domain <name> [--domain ...]
+  amnezia [--json] split exclude --file <path>
+  amnezia [--json] split exclude --cidr <IP[/prefix]> [--cidr ...]
+  amnezia [--json] split exclude --domain <name> [--domain ...]
 
-Custom lists: one IP, IP/prefix or domain per line (# comments allowed)
+Lists: one IP, IP/prefix or domain per line (# comments allowed)
 in the file, or repeated --cidr/--domain flags (comma-separated values
-allowed). Domains are resolved to /32 and /128 routes on each connect.";
+allowed). Domains are resolved to /32 and /128 routes on each connect.
+Custom routes only the listed addresses through the tunnel; exclude
+keeps the full tunnel but sends listed addresses outside it.";
 
 const SPLIT_FULL_HELP: &str = "\
 amnezia split full — route all traffic through the tunnel (from config).
@@ -1522,6 +1616,18 @@ Usage:
   amnezia [--json] split custom --file <addresses.txt>
   amnezia [--json] split custom --cidr <IP[/prefix]> [--cidr ...]
   amnezia [--json] split custom --domain <name> [--domain ...]";
+
+const SPLIT_EXCLUDE_HELP: &str = "\
+amnezia split exclude — full tunnel except listed addresses, which
+bypass the tunnel via the original default gateway.
+
+Usage:
+  amnezia [--json] split exclude --file <addresses.txt>
+  amnezia [--json] split exclude --cidr <IP[/prefix]> [--cidr ...]
+  amnezia [--json] split exclude --domain <name> [--domain ...]
+
+Domains are resolved to /32 and /128 bypass routes on each connect;
+if a domain cannot be resolved, connect fails without echoing it.";
 
 const HELPER_HELP: &str = "\
 amnezia helper — root helper installation and reachability.
@@ -1692,6 +1798,23 @@ mod tests {
                 file: None,
                 cidrs: vec!["10.0.0.1".into()],
                 domains: vec!["Telemost.Yandex.RU".into(), "example.com".into()],
+            }
+        );
+        assert_eq!(
+            parse(vec![
+                "split".into(),
+                "exclude".into(),
+                "--cidr".into(),
+                "10.0.0.1".into(),
+                "--domain".into(),
+                "Example.COM".into(),
+            ])
+            .unwrap()
+            .1,
+            Command::SplitExclude {
+                file: None,
+                cidrs: vec!["10.0.0.1".into()],
+                domains: vec!["Example.COM".into()],
             }
         );
     }

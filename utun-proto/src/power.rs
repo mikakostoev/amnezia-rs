@@ -406,6 +406,9 @@ pub struct TunnelOptions {
     pub apply_dns: bool,
     pub skip_routes: bool,
     pub allowed_ips: Option<Vec<String>>,
+    /// Resolved CIDRs bypassing the tunnel (split-exclusion); retained
+    /// so wake reconnect reapplies the same bypass routes.
+    pub exclude_ips: Option<Vec<String>>,
     pub profile_name: Option<String>,
 }
 

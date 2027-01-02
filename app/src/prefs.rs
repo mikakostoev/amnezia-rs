@@ -25,6 +25,14 @@ pub enum SplitPrefs {
         #[serde(default)]
         domains: Vec<String>,
     },
+    /// Full tunnel from config, except listed addresses/domains which
+    /// bypass the tunnel via the original default gateway.
+    Exclude {
+        #[serde(default)]
+        cidrs: Vec<String>,
+        #[serde(default)]
+        domains: Vec<String>,
+    },
 }
 
 /// Bump together with the Keychain service version in `keychain.rs`.
@@ -153,7 +161,12 @@ pub fn normalize_and_migrate(mut prefs: Prefs) -> (Prefs, bool) {
             prefs.selected = None;
         }
     }
-    if let SplitPrefs::Custom { cidrs, domains } = &prefs.split {
+    let listed = match &prefs.split {
+        SplitPrefs::Custom { cidrs, domains } => Some((cidrs, domains, false)),
+        SplitPrefs::Exclude { cidrs, domains } => Some((cidrs, domains, true)),
+        SplitPrefs::Full => None,
+    };
+    if let Some((cidrs, domains, exclude)) = listed {
         let mut clean_cidrs = Vec::new();
         let mut seen_cidrs = HashSet::new();
         for cidr in cidrs {
@@ -174,6 +187,11 @@ pub fn normalize_and_migrate(mut prefs: Prefs) -> (Prefs, bool) {
         }
         prefs.split = if clean_cidrs.is_empty() && clean_domains.is_empty() {
             SplitPrefs::Full
+        } else if exclude {
+            SplitPrefs::Exclude {
+                cidrs: clean_cidrs,
+                domains: clean_domains,
+            }
         } else {
             SplitPrefs::Custom {
                 cidrs: clean_cidrs,

@@ -199,7 +199,7 @@ amnezia doctor
 - 有意放弃 Network Extension（需要付费 Apple Developer Program），改用
   `utun` + root helper。
 - 同时只支持一个隧道；没有 Gateway API、订阅管理或自动更新。
-- 分流仅基于地址（不支持域名或按应用路由）。
+- 分流仅基于地址/域名（不支持按应用路由）；custom 模式仅所列地址走隧道，exclude 模式全隧道但所列地址除外。
 - 纯 IPv6 网络依赖该网络的 IPv6 路由/DNS 和可达的 IPv6 服务器；尚未在纯
   IPv6 网络上实测。
 - 路由/DNS 通过固定参数的 `/sbin/route` 和 `/usr/sbin/networksetup`（无

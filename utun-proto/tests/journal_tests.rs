@@ -14,7 +14,7 @@ use utun_proto::journal::{
 };
 use utun_proto::netcfg::{
     build_cleanup_plan, route_add_argv, route_delete_argv, DefaultRoute, DnsCleanupPlan,
-    DnsSnapshot, NetCleanupSnapshot, PlannedRoute,
+    DnsSnapshot, ExcludeRoutes, NetCleanupSnapshot, PlannedRoute,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -546,6 +546,7 @@ fn crash_after_journal_before_apply_recovers_at_every_point() {
         Some("192.0.2.10".parse::<IpAddr>().unwrap()),
         Some(&default),
         &allowed_ips,
+        &ExcludeRoutes::none(),
         Some(dns),
     )
     .expect("plan builds");

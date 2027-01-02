@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nblib_awg::core::routing::Cidr;
 use serde_json::json;
 use utun_proto::config::{self, ValidatedConfig};
 use utun_proto::engine::{self, EngineHandle, EngineStats};
@@ -180,6 +181,7 @@ fn start_tunnel(
     mut valid: ValidatedConfig,
     apply_dns: bool,
     skip_routes: bool,
+    exclude_ips: &[Cidr],
 ) -> Result<RunningTunnel, String> {
     let started = Instant::now();
     let mtu = valid.summary().mtu;
@@ -200,6 +202,7 @@ fn start_tunnel(
         &ifname,
         valid.interface(),
         valid.peers(),
+        exclude_ips,
         skip_routes,
         !apply_dns,
         |snapshot| {
@@ -329,7 +332,7 @@ fn perform_reconnect_attempt(
         return AttemptOutcome::Failed;
     }
 
-    let (valid, apply_dns, skip_routes) = {
+    let (valid, apply_dns, skip_routes, exclude_cidrs) = {
         let Some(session) = session_opt.as_ref() else {
             return AttemptOutcome::Fatal;
         };
@@ -345,10 +348,18 @@ fn perform_reconnect_attempt(
                 return AttemptOutcome::Fatal;
             }
         }
+        let exclude_cidrs: Vec<Cidr> = match session.options().exclude_ips.as_deref() {
+            Some(list) => match config::parse_cidr_list(list, "exclude_ips") {
+                Ok(v) => v,
+                Err(_) => return AttemptOutcome::Fatal,
+            },
+            None => Vec::new(),
+        };
         (
             valid,
             session.options().apply_dns,
             session.options().skip_routes,
+            exclude_cidrs,
         )
     };
 
@@ -361,7 +372,7 @@ fn perform_reconnect_attempt(
     if cancel() {
         return AttemptOutcome::Failed;
     }
-    let result = match start_tunnel(valid, apply_dns, skip_routes) {
+    let result = match start_tunnel(valid, apply_dns, skip_routes, &exclude_cidrs) {
         Ok(tunnel) => {
             let mut guard = lock_state(state);
             if stop.load(Ordering::SeqCst)
@@ -603,9 +614,10 @@ fn cmd_run(args: &[String]) -> i32 {
         apply_dns: !skip_dns,
         skip_routes,
         allowed_ips: None,
+        exclude_ips: None,
         profile_name,
     };
-    let tunnel = match start_tunnel(valid, options.apply_dns, options.skip_routes) {
+    let tunnel = match start_tunnel(valid, options.apply_dns, options.skip_routes, &[]) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("start failed: {e}");
@@ -779,17 +791,32 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
         Ok(v) => v,
         Err(e) => return ipc::error(e.to_string()),
     };
+    if req.allowed_ips.is_some() && req.exclude_ips.is_some() {
+        valid.zeroize_keys();
+        return ipc::error("allowed_ips and exclude_ips are mutually exclusive");
+    }
     if let Some(list) = req.allowed_ips.clone() {
         if let Err(e) = valid.apply_allowed_ips_override(&list) {
             valid.zeroize_keys();
             return ipc::error(e.to_string());
         }
     }
+    let exclude_cidrs: Vec<Cidr> = match req.exclude_ips.as_deref() {
+        Some(list) => match config::parse_cidr_list(list, "exclude_ips") {
+            Ok(v) => v,
+            Err(e) => {
+                valid.zeroize_keys();
+                return ipc::error(e.to_string());
+            }
+        },
+        None => Vec::new(),
+    };
     let apply_dns = req.effective_apply_dns();
     let options = TunnelOptions {
         apply_dns,
         skip_routes: false,
         allowed_ips: req.allowed_ips.clone(),
+        exclude_ips: req.exclude_ips.clone(),
         profile_name: None,
     };
 
@@ -822,7 +849,7 @@ fn handle_connect(state: &Arc<Mutex<HelperState>>, mut req: Request) -> serde_js
             return ipc::error_code("connect canceled by disconnect", "connect_canceled");
         }
     }
-    match start_tunnel(valid, apply_dns, false) {
+    match start_tunnel(valid, apply_dns, false, &exclude_cidrs) {
         Ok(mut tunnel) => {
             let mut guard = lock_state(state);
             if guard.generation != generation || guard.state != TunnelState::Connecting {

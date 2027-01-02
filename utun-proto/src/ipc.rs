@@ -11,10 +11,12 @@
 //! ```
 //!
 //! `connect` optionally accepts `allowed_ips` (a non-empty array of CIDR
-//! strings replacing the peer's `AllowedIPs`) and `apply_dns` (boolean,
-//! default `true`; `false` skips DNS changes while routes still apply). Both
-//! fields are optional so older clients remain compatible. Unknown fields are
-//! rejected.
+//! strings replacing the peer's `AllowedIPs`), `exclude_ips` (a non-empty
+//! array of CIDR strings routed via the original default gateway instead
+//! of the tunnel; mutually exclusive with `allowed_ips`), and `apply_dns`
+//! (boolean, default `true`; `false` skips DNS changes while routes still
+//! apply). All fields are optional so older clients remain compatible.
+//! Unknown fields are rejected.
 //!
 //! Requests are validated against a fixed op set by the helper. Peer
 //! credentials are checked with `getpeereid()` before reading any payload.
@@ -48,8 +50,14 @@ pub struct Request {
     pub config_b64: Option<Zeroizing<String>>,
     /// Optional replacement for `peers[0].allowed_ips`, each entry a CIDR.
     /// `None` keeps the config's `AllowedIPs`; `Some([])` is rejected.
+    /// Mutually exclusive with `exclude_ips`.
     #[serde(default)]
     pub allowed_ips: Option<Vec<String>>,
+    /// Optional CIDRs that bypass the tunnel via the original default
+    /// gateway (split-exclusion). `None` excludes nothing; `Some([])` is
+    /// rejected. Mutually exclusive with `allowed_ips`.
+    #[serde(default)]
+    pub exclude_ips: Option<Vec<String>>,
     /// Whether the helper applies DNS. `None` defaults to true.
     #[serde(default)]
     pub apply_dns: Option<bool>,
@@ -201,11 +209,13 @@ pub fn request_connect(config_b64: &str) -> Value {
     json!({"op": "connect", "config_b64": config_b64})
 }
 
-/// Build a `connect` request with optional AllowedIPs override and DNS toggle.
-/// Optional fields are omitted when `None`.
+/// Build a `connect` request with optional AllowedIPs override,
+/// exclusion list, and DNS toggle. Optional fields are omitted when
+/// `None`.
 pub fn request_connect_with_options(
     config_b64: &str,
     allowed_ips: Option<&[String]>,
+    exclude_ips: Option<&[String]>,
     apply_dns: Option<bool>,
 ) -> Value {
     let mut obj = serde_json::Map::new();
@@ -213,6 +223,9 @@ pub fn request_connect_with_options(
     obj.insert("config_b64".to_string(), json!(config_b64));
     if let Some(list) = allowed_ips {
         obj.insert("allowed_ips".to_string(), json!(list));
+    }
+    if let Some(list) = exclude_ips {
+        obj.insert("exclude_ips".to_string(), json!(list));
     }
     if let Some(apply) = apply_dns {
         obj.insert("apply_dns".to_string(), json!(apply));
